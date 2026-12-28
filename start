@@ -1,0 +1,143 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+repair=false
+for flag in "$@"; do
+    case "$flag" in
+        --diagnose|--report|--replay)
+            if [[ $# -ne 1 ]]; then
+                echo "Run $flag on its own." >&2
+                exit 2
+            fi ;;
+    esac
+done
+case "${1:-}" in
+    --help|-h)
+        echo 'Usage: ./start [--repair-permissions] [--docs-and-codex] [--prompts-only] [--no-vision] [--no-prompts] [--app com.example.Editor] [--site write.example.org]'
+        echo 'Installs DiffData Write in your Applications folder and opens project setup.'
+        echo 'A reinstall refreshes missing permissions for selected sources once. You approve access in macOS.'
+        echo 'Use --docs-and-codex to stage Google Docs OCR and desktop chats without losing other sources.'
+        echo 'Use --repair-permissions to clear only this app’s Accessibility and Screen Recording decisions and request approval again. May be followed by --docs-and-codex.'
+        echo 'Use --prompts-only for a new CLI-only project without permission requests.'
+        echo 'Use --diagnose for a three-minute local capture test, separate from your project.'
+        echo 'Use --report or --replay to inspect the latest test without installing or starting capture.'
+        echo 'Use --check to test recognition on generated text without installing or recording.'
+        exit 0 ;;
+    --repair-permissions)
+        shift
+        if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --docs-and-codex ) ]]; then
+            echo 'Use --repair-permissions alone or followed by --docs-and-codex.' >&2
+            exit 2
+        fi
+        repair=true ;;
+esac
+if [[ " $* " == *" --repair-permissions "* ]]; then
+    echo 'Use --repair-permissions first. See ./start --help.' >&2
+    exit 2
+fi
+bundle='DiffData Write.app'
+payload="$PWD/build/DiffDataWrite.zip"
+if [[ ! -f "$payload" ]]; then ./build.sh; fi
+work="$(mktemp -d "${TMPDIR:-/tmp}/diffdata-write.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+/usr/bin/unzip -q "$payload" -d "$work"
+source_app="$work/$bundle"
+/usr/bin/codesign --verify --strict -R='identifier "org.diffdata.write"' "$source_app"
+if [[ "${1:-}" == --report || "${1:-}" == --replay ]]; then
+    "$source_app/Contents/MacOS/DiffDataWrite" "$1"
+    exit
+fi
+if [[ "${1:-}" == --check ]]; then
+    /usr/bin/open -W -n -g --stdout "$work/result" "$source_app" --args --check
+    cat "$work/result"
+    grep -q '^CHECK PASSED' "$work/result"
+    exit
+fi
+# Never downgrade, replace an unrelated app, or change the signature on a reinstall.
+apps="$HOME/Applications"
+app="$apps/$bundle"
+mkdir -p "$apps"
+install_app=true
+identity_changed=false
+if [[ -e "$app" || -L "$app" ]]; then
+    if [[ -L "$app" || ! -d "$app" ]] || ! /usr/bin/codesign --verify --strict -R='identifier "org.diffdata.write"' "$app" 2>/dev/null; then
+        echo "Stopped. There is already a different application at $app." >&2
+        exit 1
+    fi
+    if cmp -s "$source_app/Contents/MacOS/DiffDataWrite" "$app/Contents/MacOS/DiffDataWrite" && cmp -s "$source_app/Contents/Info.plist" "$app/Contents/Info.plist"; then
+        install_app=false
+    else
+        old=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Contents/Info.plist")
+        new=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$source_app/Contents/Info.plist")
+        if [[ ! $old =~ ^[0-9]+$ || ! $new =~ ^[0-9]+$ || $old -ge $new ]]; then
+            echo "Stopped. An equal or newer build is installed at $app." >&2
+            exit 1
+        fi
+        # Test the old app's designated requirement against the new code.
+        # Bundle ID alone cannot tell us if macOS can reuse a previous grant.
+        # This is a hint for setup, never a reason to revoke or assume access.
+        prior=$(/usr/bin/codesign -d -r- "$app" 2>&1 |
+            /usr/bin/sed -n -e 's/^# *designated => //p' -e 's/^designated => //p') || prior=''
+        if [[ -n "$prior" ]] && ! /usr/bin/codesign --verify --strict -R="$prior" "$source_app" 2>/dev/null; then
+            identity_changed=true
+        fi
+    fi
+fi
+# A repeat run of the installer is a reinstall even if the signed build
+# has not changed. A deleted app can also have an existing project.
+reinstall=false
+state="$HOME/Library/Application Support/DiffData Write"
+if ! $repair && [[ " $* " != *" --prompts-only "* && " $* " != *" --record "* &&
+                   "${1:-}" != --install-only &&
+                   ( -d "$app" || -f "$state/Current.json" || -f "$state/PendingSetup.json" ) ]]; then
+    reinstall=true
+fi
+# An already-running instance ignores new launch arguments. Only close a
+# paused copy. The same live-project check applies to reinstall and upgrade.
+if [[ -d "$app" && "${1:-}" != --install-only ]] && { $install_app || $repair || $reinstall || [[ " $* " == *" --docs-and-codex "* ]]; }; then
+    if ! "$source_app/Contents/MacOS/DiffDataWrite" --prepare-update; then
+        echo 'DiffData Write is still running. Pause and quit it, then repeat this command.' >&2
+        exit 1
+    fi
+fi
+if $install_app; then
+    stage="$(mktemp -d "$apps/.diffdata-install.XXXXXX")"
+    /usr/bin/ditto "$source_app" "$stage/$bundle"
+    /usr/bin/codesign --verify --strict "$stage/$bundle"
+    if [[ -d "$app" ]]; then mv "$app" "$stage/previous.app"; fi
+    if ! mv "$stage/$bundle" "$app"; then
+        if [[ -d "$stage/previous.app" && ! -e "$app" ]]; then mv "$stage/previous.app" "$app"; fi
+        exit 1
+    fi
+    if [[ -d "$stage/previous.app" ]]; then
+        mkdir -p "$HOME/.Trash"
+        mv "$stage/previous.app" "$HOME/.Trash/DiffData Write previous $(basename "$stage").app"
+    fi
+    rmdir "$stage"
+fi
+if [[ "${1:-}" == --install-only ]]; then exit 0; fi
+# Remove the temporary bundle before asking macOS to resolve an application.
+rm -rf "$work"
+trap - EXIT
+if $repair; then
+    echo 'Resetting prior Accessibility and Screen Recording decisions for DiffData Write only. You still approve access in macOS.'
+    # This operation can only revoke/reset. Never use sudo, reset All or omit the app ID.
+    for service in Accessibility ScreenCapture; do
+        if ! /usr/bin/tccutil reset "$service" org.diffdata.write; then
+            echo "macOS could not reset $service. In System Settings remove only DiffData Write from that list, then use Allow in setup." >&2
+        fi
+    done
+    set -- --permission-setup "$@"
+elif $reinstall; then
+    echo 'DiffData Write will refresh missing access for selected sources once. You still approve access in macOS.'
+    if $identity_changed; then set -- --identity-changed "$@"; fi
+fi
+if $reinstall; then set -- --reinstall "$@"
+elif $install_app; then set -- --installed "$@"; fi
+echo "Approve DiffData Write in System Settings. If it is missing, use + and select $app"
+# Launch a real application. Running its binary in the terminal can attribute
+# a request to the terminal rather than to the installed app.
+if ! /usr/bin/open "$app" --args --show "$@"; then
+    echo "Couldn’t launch $app. Open this installed app in Finder." >&2
+    exit 1
+fi
