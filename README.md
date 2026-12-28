@@ -8,7 +8,6 @@ git clone https://github.com/davidcrispell/diffdata-write.git && ./diffdata-writ
 
 ## Requirements
 
-- Access to this private repository
 - macOS 14 or later
 - Xcode Command Line Tools (`xcode-select --install`)
 - Accessibility permission for text field capture
