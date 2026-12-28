@@ -84,6 +84,10 @@ final class Recorder: ObservableObject {
         }
         return items
     }
+    var testChatReady: Bool {
+        diagnosticMode && live && diagnosticSource != .docs && !missedField && composerRetry == nil &&
+            field?.source == diagnosticSource.rawValue && field?.old.emptyMarker != nil
+    }
     var modeLabel: String { diagnosticMode ? (live ? "Testing" : "Capture test") : mode.rawValue }
 
     enum Interruption: Hashable { case sleep, switched }
@@ -175,7 +179,7 @@ final class Recorder: ObservableObject {
     @Published private(set) var refreshWarning: String?
     private static let repairKey = "PendingDocsAndCodexSetup"
     private static func requestKey(_ step: PermissionPlan.Step) -> String {
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "17"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "23"
         return "WriteSetup." + build + "." + step.rawValue
     }
     private var autoStart: Bool
@@ -992,6 +996,11 @@ final class Recorder: ObservableObject {
                 guard let self, self.epoch == session, self.live else { return }
                 self.reading = false
                 self.observe(r,input:input)
+                // The editor may still be getting focus on activation. Give
+                // it one early recheck before the next regular poll.
+                if trigger == .activation, case .unavailable = r {
+                    self.requestComposerRead(.retry)
+                }
             }
         }
     }
@@ -1027,12 +1036,15 @@ final class Recorder: ObservableObject {
             var issue: EditSummary.Interruption?
             var resumed = false
             var replacement = false
+            var largeEdit: Int?
+            var draftReturn: ProbeRow.DraftReturn?
             defer {
                 trace?.field(snap,recent:recent,changed:newField,outcome:outcome,interruption:issue,
                              resumed:resumed,continued:carried,sameComposer:sameComposer,
                              anchored:key.composer?.identifier?.isEmpty == false && key.composer?.bounds != nil,
                              subscriptions:simulated ? nil : composerObserver.subscriptionCount,
                              retryChange:outcome == .retry ? composerRetry?.change : nil,
+                             largeEdit:largeEdit,draftReturn:draftReturn,
                              input:input,now:now)
             }
             if missedField && now.timeIntervalSince(fieldSeen) > 1.2 { finishField(.gap) }
@@ -1045,6 +1057,11 @@ final class Recorder: ObservableObject {
                     switch pending.decision(snap,draft:draft,recent:recent,now:now) {
                     case .wait: composerRetry = pending; outcome = .waiting; return
                     case .resume: resumed = true; composerRetry = nil
+                    case .finalAppend:
+                        field?.finishTail(pending.sample,at:pending.time)
+                        dirty = true
+                        composerRetry = nil
+                        resumed = true
                     case .replacement:
                         resumed = true
                         replacement = true
@@ -1080,22 +1097,34 @@ final class Recorder: ObservableObject {
                 }
                 if !continued {
                     finishField()
-                    if let (previous, draft) = returnDrafts.removeValue(forKey:source),
-                       previous == key, previous.sameComposer(as:key),
-                       let last = draft.last, now.timeIntervalSince(last) >= 0, now.timeIntervalSince(last) <= 120,
-                       draft.matches(snap),
-                       !excluded.contains(draft.id),
-                       hasCheckpoint(draft.id) {
-                        carried = true
-                        field = draft
-                    } else {
-                        field = FieldDraft(snap, source: source)
+                    if let (previous, draft) = returnDrafts.removeValue(forKey:source) {
+                        let age = now.timeIntervalSince(draft.last ?? .distantPast)
+                        if !(0...120).contains(age) || excluded.contains(draft.id) || !hasCheckpoint(draft.id) {
+                            draftReturn = .unavailable
+                        } else if !draft.matches(snap) {
+                            draftReturn = .changedText
+                        } else {
+                            // An AX element may be recreated on activation.
+                            // Require a short absence, distinctive text and
+                            // matching window and editor anchors in that case.
+                            let redraw = age <= 15 && draft.old.value.trimmingCharacters(in:.whitespacesAndNewlines).count >= 16
+                            if previous.matchesReturningEditor(key,allowRedraw:redraw) {
+                                draftReturn = previous == key ? .sameEditor : .rebuiltEditor
+                                carried = true
+                                field = draft
+                            } else {
+                                draftReturn = .differentEditor
+                            }
+                        }
                     }
+                    if !carried { field = FieldDraft(snap, source: source) }
                 }
-                fieldID = key
             }
+            // Keep the last observed frame for a growing multiline editor.
+            fieldID = key
             fieldSeen = now
             if carried { outcome = .same }
+            let before = trace?.kind == .free && !replacement ? field?.old.value : nil
             let result = field?.observe(snap,recentActivity:recent,now:now,confirmedReplacement:replacement)
             switch result {
             case .rejected:
@@ -1118,6 +1147,9 @@ final class Recorder: ObservableObject {
                 fieldID = key; fieldSeen = now; field = FieldDraft(snap, source: source)
             case .changed:
                 outcome = field?.blocked == true ? .blocked : .accepted
+                if outcome == .accepted, let before, let after = field?.old.value {
+                    largeEdit = DiagnosticReport.largeEdit(from:before,to:after)
+                }
                 dirty = true
                 if field?.blocked == true { persistField() }
             default: break
@@ -1182,7 +1214,7 @@ final class Recorder: ObservableObject {
             stream.recognizing = nil
             if let page = result.page {
                 self.accept(page,at:frame.time,activity:frame.activity,scroll:frame.scroll,stream:stream,
-                            retriedAfter:result.retriedAfter)
+                            retriedAfter:result.retriedAfter,filteredCaret:result.filteredCaret)
                 if self.document === stream { self.setStatus("Google Docs · visual estimates") }
             } else {
                 self.trace?.add(ProbeRow(event:.ocrFailed,retriedAfter:result.retriedAfter,ocrIssue:result.failure),at:frame.time)
@@ -1222,9 +1254,9 @@ final class Recorder: ObservableObject {
         accept(page,at:time,activity:activity,scroll:scroll,stream:document)
     }
     private func accept(_ page: Page, at time: Date, activity: TimeInterval, scroll: TimeInterval,
-                        stream: DocumentRead, retriedAfter: OCRIssue? = nil) {
+                        stream: DocumentRead, retriedAfter: OCRIssue? = nil, filteredCaret: Bool = false) {
         let entry = stream.draft.accept(page:page,at:time,activity:activity,scroll:scroll)
-        trace?.page(page,at:time,activity:activity,scroll:scroll,draft:stream.draft,retriedAfter:retriedAfter)
+        trace?.page(page,at:time,activity:activity,scroll:scroll,draft:stream.draft,retriedAfter:retriedAfter,filteredCaret:filteredCaret)
         if let entry { save(entry,delayed:closingDocument === stream) }
     }
     private func finishClosingDocument() {

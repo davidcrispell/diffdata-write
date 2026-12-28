@@ -34,6 +34,7 @@ struct EditSummary: Codable, Equatable {
     let revisions: Int
     var end: End
     var interruption: Interruption? = nil
+    var lastEditAtClear: Bool? = nil
 }
 
 // Old versions have individual changes, no boundary information and second-
@@ -66,6 +67,55 @@ struct WritingRecord: Identifiable {
             }
         }
     }
+    // Classify the observed boundary, independent of spelling, length or
+    // writing style. Nothing here establishes authorship or permission to use
+    // the text. Compute on export so existing projects need no migration.
+    struct Quality: Codable, Equatable {
+        enum Tier: String, Codable {
+            case submitted
+            case draftCandidate = "draft_candidate"
+            case review
+        }
+        enum Flag: String, Codable {
+            case visualEstimate = "visual_estimate"
+            case uncertainAuthor = "authorship_uncertain"
+            case missingContext = "partial_field"
+            case replaced = "replaced_baseline"
+            case noClear = "no_clear_observed"
+            case interrupted
+            case finalAtClear = "final_edit_at_clear"
+            case fragments = "fragmented"
+            case placeholder = "unexpanded_paste"
+        }
+        let tier: Tier
+        let flags: [Flag]
+    }
+    var quality: Quality {
+        var flags = [Quality.Flag]()
+        if observations.count != 1 || first.fragments.count != 1 { flags.append(.fragments) }
+        switch kind {
+        case .prompt:
+            if first.text.range(of:#"(?i)\[pasted (?:text|content)\s*#?\d+"#,options:.regularExpression) != nil {
+                flags.append(.placeholder)
+            }
+            if flags.isEmpty { return Quality(tier:.submitted,flags:[]) }
+        case .estimate:
+            flags += [.visualEstimate,.uncertainAuthor]
+        case .fragments:
+            if flags.isEmpty { flags.append(.fragments) }
+        case .insertion, .draft:
+            let edit = first.edit
+            if kind == .insertion { flags.append(.missingContext) }
+            if edit?.basis == .replacement { flags.append(.replaced) }
+            if edit?.interruption != nil || edit?.end == .change || edit?.end == .gap {
+                flags.append(.interrupted)
+            } else if edit?.end != .cleared { flags.append(.noClear) }
+            if edit?.lastEditAtClear == true { flags.append(.finalAtClear) }
+            if flags.isEmpty && edit?.basis == .draft { return Quality(tier:.draftCandidate,flags:[]) }
+        }
+        return Quality(tier:.review,flags:flags)
+    }
+
     var label: String {
         switch kind {
         case .prompt: return "Submitted prompt"
@@ -141,7 +191,7 @@ extension WritingRecord: Encodable {
     }
     private enum Key: CodingKey {
         case id, source, method, kind, startedAt, updatedAt, fragments, text, edit
-        case grouping, observations, hasGaps, submissionConfirmed
+        case grouping, observations, hasGaps, submissionConfirmed, quality
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy:Key.self)
@@ -156,6 +206,7 @@ extension WritingRecord: Encodable {
         let interrupted = first.edit?.end == .change || first.edit?.end == .gap
         try c.encode(kind == .fragments || pieces.count > 1 || (kind != .prompt && interrupted),forKey:.hasGaps)
         try c.encode(kind == .prompt,forKey:.submissionConfirmed)
+        try c.encode(quality,forKey:.quality)
         if pieces.count == 1 && kind != .fragments { try c.encode(pieces[0],forKey:.text) }
         try c.encodeIfPresent(first.edit,forKey:.edit)
         if observations.count > 1 {

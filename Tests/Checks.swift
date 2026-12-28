@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import CoreText
 import SwiftUI
 import Vision
 
@@ -2155,6 +2156,849 @@ private func lineEvidenceChecks() {
     check(draft.finish() == nil,"deleting an active line cancels the estimate")
 }
 
+@MainActor private func longChatDrafts(_ root: URL) throws {
+    step("Sustained chat typing, delayed activity, corrections and independent messages")
+    let key = FieldID(pid:90,field:AXUIElementCreateApplication(90),context:"chat")
+    for source in [TestSource.codex, .slack] {
+        for initial in ["\n\n","XY"] {
+            let base = root.appendingPathComponent("sustained-\(source.logName)-\(initial == "XY" ? "existing" : "empty")")
+            let r = Recorder(options:Options(["--diagnose"]),base:base,simulated:true)
+            r.appear()
+            r.selectTestSource(source)
+            r.simulateAccess(true,screen:false)
+            r.confirmSetup()
+            let t = r.trace!.start
+            let prefill = initial == "XY" ? initial : ""
+            func write(_ text:String,_ ms:Int,_ fresh:Bool = true) {
+                r.observe(.field(key,source.rawValue,snap(prefill+text),fresh),now:t.addingTimeInterval(Double(ms)/1000))
+            }
+            r.observe(.field(key,source.rawValue,snap(initial),false),now:t)
+            check(r.testChatReady == prefill.isEmpty && r.trace?.initialCharacters == prefill.count,"detect an empty first read, including paragraph markers")
+            if source == .codex && prefill.isEmpty { try render(r,"chat-ready") }
+            let prefix = "A longer draft"
+            write("A ",100); write("A longer",180); write(prefix,250)
+            let id = r.freePreview.first?.id
+            // An activity update while unchanged, then a second delayed
+            // burst. Repeated reads never authorize the pending addition.
+            for (ms,n,fresh) in [(335,1,false),(440,2,false),(490,2,true),(620,2,true),
+                                (770,2,true),(900,2,false),(1170,3,false),(1300,4,false),
+                                (1420,5,false),(1460,6,false)] {
+                write(prefix+String(" about".prefix(n)),ms,fresh)
+            }
+            check(r.freePreview.map(\.text) == [prefix],"pending additions remain outside the preview")
+            let full = prefix+" about research"
+            write(prefix+" about ",1510)
+            write(full,1620)
+            check(r.freePreview.map(\.text) == [full] && r.freePreview.first?.id == id,"keep the same ID after delayed confirmation")
+            write(String(full.dropLast(6)),1780,false)
+            write(String(full.dropLast(9)),1910)
+            check(r.freePreview.map(\.text) == [String(full.dropLast(9))],"a burst of backspaces only edits the current span")
+            write(full+"?",2020)
+            write(full+".",2130,false)
+            write(full+". ",2250,false)
+            write(full+". N",2280)
+            let edited = full+". Next"
+            write(edited,2370)
+            write(edited+"x",2490,false)
+            write(edited+"xy",2580,false)
+            write(edited+"xy",2690,true)
+            write(edited+"x",2790)
+            check(r.freePreview.map(\.text) == [edited+"x"],"confirmed backspace can retract a pending character")
+            write(edited+"xy",2900,false)
+            write(edited+"xy",3030,true)
+            write(edited,3180)
+            write(edited+" steps.",3250)
+            check(r.freePreview.first?.id == id && r.freePreview.count == 1,"backspacing past a tentative edit does not split a message")
+            r.changeFocus()
+            check(!r.testChatReady,"leaving a composer clears its ready indication")
+            r.stop()
+            check(r.freePreview.map(\.text) == [edited+" steps."],"final preview keeps the draft and excludes prefill")
+            let rows = try CaptureTest.load(base:base,source:source)
+            check(!rows.contains { $0.interruption != nil && $0.event == .finishField } &&
+                  rows.contains { $0.retryChange == .correction } && rows.contains { $0.retryChange == .deletion },
+                  "one draft survives correction and backspace delays")
+            check(DiagnosticReport(rows:rows).summary.contains(prefill.isEmpty ? "empty draft" : "2 existing characters"),
+                  "show whether the initial read excluded text")
+            if source == .codex && !prefill.isEmpty { try render(r,"chat-existing") }
+        }
+    }
+
+    // Test normal project recording and export. A renewal must never
+    // substitute for an edit, persist across focus or extend indefinitely.
+    let r = Recorder(options:Options(["--record"]),base:root.appendingPathComponent("chat-guard"),simulated:true)
+    r.appear()
+    let t = Date()
+    let a = "Existing message"
+    var ms = 0
+    func send(_ text:String,_ gap:Int = 100,_ recent:Bool = true) {
+        ms += gap
+        r.observe(.field(key,Policy.chatName,snap(text),recent),now:t.addingTimeInterval(Double(ms)/1000))
+    }
+    func renew() {
+        send(""); send("Ex"); send("Exist"); send(a)
+        send(a+"!",100,false); send(a+"!",140)
+    }
+    renew(); send(a+"!",200,false); r.changeFocus()
+    check(r.entries.first?.text == a,"focus ends an unconfirmed addition")
+    renew(); send(a+"!",190,false); send(a+"!",190,false); send(a+"abcd",100)
+    r.changeFocus()
+    check(!r.entries.contains { $0.text == a+"abcd" },"an unrelated edit after a renewal cannot absorb pending text")
+    renew(); send(a+"!",190,false); send(a+"!",190,false); send(a+"!",190,false)
+    send(a+"!",190,false); send(a+"!",190,false); send(a+"! next",190)
+    r.changeFocus()
+    check(r.entries.first?.text == " next","the extended deadline is anchored to the first uncertain edit")
+    renew(); send(a+"! delayed",400); r.changeFocus()
+    check(r.entries.first?.text == " delayed","a gap between samples breaks the longer retry")
+    renew(); send(a+"!abc",120,false); send(a+"!abcdef",120,false); send(a+"!abcdef.",100)
+    r.changeFocus()
+    check(r.entries.first?.text == ".","a renewed burst cannot silently grow past six units")
+    renew(); send(""); send("Separate message"); send("")
+    check(r.entries.prefix(2).map(\.text) == ["Separate message",a],"a clear remains a boundary despite recent activity")
+    renew(); r.pause(); r.start(); send(a+"!"); send(a+"! new"); r.pause()
+    check(r.entries.first?.text == " new","pause drops pending additions and their evidence")
+    let exported = root.appendingPathComponent("long-chat-export.jsonl")
+    check(r.finishExport(to:exported),"export sustained drafts")
+    let data = try String(contentsOf:exported,encoding:.utf8)
+    check(!data.contains(a+"!"),"no unconfirmed text in project exports")
+}
+
+@MainActor private func measuredChatEdits(_ root: URL) throws {
+    step("Delayed activity at the start of a chat, repeated pastes, undo and export")
+    let key = FieldID(pid:93,field:AXUIElementCreateApplication(93),context:"chat")
+    let other = FieldID(pid:94,field:AXUIElementCreateApplication(94),context:"other")
+    let block = String(String(repeating:"A paragraph with 🪁 and punctuation. ",count:10).prefix(339)) + "\n"
+    let original = "First line\n" + block
+    let repeated = original + block
+    func sample(_ text:String,_ age:Int) -> Snapshot {
+        var value = snap(text)
+        value.activityAge = Double(age)/1000
+        return value
+    }
+    for source in [TestSource.codex,.slack] {
+        let base = root.appendingPathComponent("measured-" + source.logName)
+        let r = Recorder(options:Options(["--diagnose"]),base:base,simulated:true)
+        r.appear()
+        r.selectTestSource(source)
+        r.simulateAccess(true,screen:false)
+        r.confirmSetup()
+        let t = r.trace!.start
+        func send(_ text:String,_ ms:Int,_ age:Int) {
+            r.observe(.field(key,source.rawValue,sample(text,age),age < 850),
+                      now:t.addingTimeInterval(Double(ms)/1000),input:ProbeRow(event:.field,ageMS:age))
+        }
+        send("\n",0,13166)
+        send("F",28,13193); send("Fi",77,13243); send("Fir",182,13348); send("Firs",272,13438)
+        check(r.freePreview.isEmpty,"the initial burst waits for activity")
+        send("First",344,510)
+        check(r.freePreview.map(\.text) == ["First"],"recover the first four characters when activity catches up")
+        let id = r.freePreview.first?.id
+        send("First lin",500,666)
+        send("First line",710,876); send("First line\n",840,506)
+        send("First line\n\n",950,616)
+        check(r.freePreview.map(\.text) == ["First line\n"],"ignore a marker appearing during the retry")
+        for i in stride(from:10,to:block.count,by:10) {
+            send("First line\n"+block.prefix(i),960+i,540)
+        }
+        send(original+"\n",1310,570)
+        send(original+"\n",3810,2586)
+        // Let one editor expose the paste before the caret moves.
+        if source == .slack {
+            var lagging = snap(repeated+"\n",original.utf16.count)
+            lagging.activityAge = 2.693
+            r.observe(.field(key,source.rawValue,lagging,false),now:t.addingTimeInterval(3.917))
+        } else { send(repeated+"\n",3917,2693) }
+        send(repeated+"\n",3944,2720); send(repeated+"\n",4098,2874)
+        check(r.freePreview.map(\.text) == [original],"stale polls alone cannot confirm a paste")
+        send(repeated+"\n",4232,508)
+        check(r.freePreview.map(\.text) == [repeated] && r.freePreview.first?.id == id,
+              "a repeated paragraph remains twice within one draft even without another edit")
+        send(repeated+"\n",6472,2748)
+        send(original+"\n",6521,2797); send(original+"\n",6613,2889); send(original+"\n",6755,531)
+        check(r.freePreview.map(\.text) == [original],"a confirmed undo removes just the second paragraph")
+        send(original+"new clause",6940,716)
+        send(original+"new clause",7100,876)
+        send(original+"new",7200,976); send(original+"ne",7310,1086)
+        send(original+"nex",7430,1206); send(original+"next",7570,540)
+        check(r.freePreview.map(\.text) == [original+"next"],"slow backspace and correction stay inside the draft")
+        send(original+"next.",7690,660)
+        send("\n",7820,790)
+        r.stop()
+        check(r.freePreview.map(\.text) == [original+"next."] && r.freePreview.first?.id == id,
+              "one final record contains only the corrected text")
+        let rows = try CaptureTest.load(base:base,source:source)
+        check(rows.compactMap(\.largeEdit) == [340,-340] && DiagnosticReport(rows:rows).summary.contains("+340   -340"),
+              "count each confirmed large edit once in characters, including undo")
+        check(!rows.contains { $0.event == .finishField && $0.interruption != nil },"no false boundary")
+        let json = try String(contentsOf:CaptureTest.folder(base).appendingPathComponent(source.logName),encoding:.utf8)
+        check(!json.contains("paragraph") && !json.contains("First") && !json.contains("🪁"),"no test text in the log")
+        if source == .codex { try render(r,"chat-paste") }
+
+        let project = Recorder(options:Options(["--record","--no-prompts"]),
+                               base:root.appendingPathComponent("export-" + source.logName),simulated:true)
+        project.appear()
+        func record(_ text:String,_ ms:Int,_ age:Int) {
+            project.observe(.field(key,source.rawValue,sample(text,age),age < 850),
+                            now:t.addingTimeInterval(Double(ms)/1000))
+        }
+        record("",0,1800); record(original,80,510); record(original,1850,2280)
+        record(repeated,1950,2380); record(repeated,2120,2550); record(repeated,2265,508)
+        record("",2320,563)
+        let url = root.appendingPathComponent("repeated-" + source.logName)
+        check(project.finishExport(to:url),"export repeated text")
+        let exported = try JSONSerialization.jsonObject(with:Data(contentsOf:url)) as? [String:Any]
+        check(exported?["text"] as? String == repeated && exported?["hasGaps"] as? Bool == false,
+              "a delayed duplicate survives export twice in one complete record")
+    }
+
+    let t = Date()
+    let fixture = FixtureValue.phrase
+    let timed = DiagnosticReport(rows:[
+        ProbeRow(event:.start,source:.codex,testKind:.sentence),
+        ProbeRow(event:.field,ageMS:2500,length:0,fixture:FixtureValue(""),caret:0,selection:0,
+                 recent:false,newField:true,outcome:.baseline),
+        ProbeRow(event:.field,us:100000,ageMS:2600,length:fixture.count,fixture:FixtureValue(fixture),
+                 caret:fixture.count,selection:0,recent:false,newField:false),
+        ProbeRow(event:.field,us:245000,ageMS:2745,length:fixture.count,fixture:FixtureValue(fixture),
+                 caret:fixture.count,selection:0,recent:false,newField:false),
+        ProbeRow(event:.field,us:380000,ageMS:510,length:fixture.count,fixture:FixtureValue(fixture),
+                 caret:fixture.count,selection:0,recent:true,newField:false),
+        ProbeRow(event:.stop,us:500000)])
+    try check(timed.replay()?.exact == true,"a complete measurement series replays a delayed paste into an empty composer")
+    let r = Recorder(options:Options(["--record","--no-prompts"]),base:root.appendingPathComponent("measured-guard"),simulated:true)
+    r.appear()
+    var ms = 0
+    func read(_ text:String,_ age:Int,_ gap:Int = 100,_ field:FieldID? = nil) {
+        ms += gap
+        r.observe(.field(field ?? key,Policy.chatName,sample(text,age),age < 850),
+                  now:t.addingTimeInterval(Double(ms)/1000))
+    }
+    func pending() { read("",1600); read("Known",550); read("Known",2400,1850); read("Known"+block,2500) }
+    pending(); read("Known"+block,2600); read("Known"+block,2700); r.changeFocus()
+    pending(); read("Known"+block,2600); read("Known"+block,2700); read("Known"+block,2800)
+    read("Known"+block,2900); read("Known"+block,3000); read("Known"+block,3100); read("Known"+block,510)
+    r.changeFocus()
+    pending(); read("Known"+block,510,300); r.changeFocus()
+    pending(); read("Known"+block,2600); read("Known"+block,20,200); r.changeFocus()
+    pending(); read("Known"+block,510,120,other); r.changeFocus()
+    pending(); r.observe(.unavailable(key.pid,"gap"),now:t.addingTimeInterval(Double(ms+10)/1000))
+    read("Known"+block,510); r.changeFocus()
+    pending(); r.pause(); r.start(); read("Known"+block,510); r.changeFocus()
+    pending(); read("",550); r.changeFocus()
+    pending(); read("unrelated text",525); r.changeFocus()
+    read("prefill",1200); read("prefill"+block,1300); read("prefill"+block,520); r.changeFocus()
+    read("",1600); read("Known",550); read("Known api_key=hidden",1600); read("Known api_key=hidden",510)
+    r.stop()
+    check(!r.entries.isEmpty && r.entries.allSatisfy { $0.text == "Known" },
+          "timeouts, unrelated activity, focus, pause, clear, unavailability, secrets and prefill never confirm a pending paste")
+}
+
+@MainActor private func interiorChatEdits(_ root: URL) throws {
+    step("Revise earlier words without splitting a message or losing the next paragraph")
+    let key = FieldID(pid:97,field:AXUIElementCreateApplication(97),context:"chat")
+    let lead = "Can we share the 🪁 notes with "
+    let word = "authors ", replacement = "reviewers "
+    let end = "as well? "
+    let location = lead.utf16.count, right = location + word.utf16.count
+    let original = lead + word + end, revised = lead + replacement + end
+    let first = "A separate message."
+    let last = "Another message."
+    let expected = revised + "\nOh! Check the blue page.\nAlso check the next page.\nOf course."
+    let t = Date()
+    for source in [Policy.chatName,"Slack"] {
+        for mode in 0...2 {
+            let name = "interior-\(source)-\(mode)"
+            let r = Recorder(options:Options(["--record","--no-prompts"]),base:root.appendingPathComponent(name),simulated:true)
+            r.appear()
+            func send(_ text:String,_ ms:Int,_ age:Int,_ pos:Int? = nil,_ length:Int = 0) {
+                var value = snap(text,pos,length)
+                value.activityAge = Double(age)/1000
+                r.observe(.field(key,source,value,age < 850),now:t.addingTimeInterval(Double(ms)/1000))
+            }
+            send("\n",0,1400); send(first,100,550); send("\n",200,650)
+            send(original,300,750)
+            // Selection, word backspace, or a click that fell between reads.
+            if mode == 0 { send(original,5800,650,location,word.utf16.count) }
+            if mode == 1 { send(original,5800,650,right) }
+            if mode == 2 { send(original,5800,650) }
+            send(lead+end,6000,999,location)
+            send(lead+end,6033,532,location)
+            send(lead+"r"+end,6361,859,location+1)
+            send(lead+"re"+end,6444,942,location+2)
+            send(lead+"re"+end,6591,590,location+2)
+            send(revised,6730,729,location+replacement.utf16.count)
+            send(revised,7000,999)
+            // An empty paragraph marker turns into the next initial.
+            send(revised+"\n",7110,1109)
+            send(revised+"\n\n",7230,1229)
+            send(revised+"\nO",7330,515)
+            let line = revised + "\nOh! Check the page."
+            send(line,7430,615)
+            let p = line.utf16.count - "page.".utf16.count
+            send(line,7730,915,p)
+            let corrected = revised + "\nOh! Check the blue page."
+            send(corrected,7810,995,p+5)
+            send(corrected,7940,625,p+5)
+            send(corrected,8070,755)
+            send(corrected+"\n\n",8200,885)
+            send(corrected+"\nA",8330,515)
+            let more = corrected + "\nAlso check the next page."
+            send(more,8450,635); send(more+"\n\n",8690,875)
+            send(more+"\nO",8840,525); send(expected,8950,635)
+            send("\n",9050,735); send(last,9140,825); send("\n",9260,545)
+            check(r.entries.map(\.text) == [last,expected,first],"\(name) keeps three messages and every paragraph initial")
+            guard r.entries.count == 3 else { continue }
+            let saved = r.entries[1]
+            check(saved.edit?.basis == .draft && saved.edit?.end == .cleared && saved.edit?.interruption == nil,
+                  "an earlier edit keeps the original draft intact")
+            let url = root.appendingPathComponent(name+".jsonl")
+            check(r.finishExport(to:url),"export three separate messages")
+            let rows = try Data(contentsOf:url).split(separator:10).map { try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any] }
+            check(rows.compactMap { $0["text"] as? String } == [first,expected,last] &&
+                  rows.allSatisfy { $0["hasGaps"] as? Bool == false && $0["submissionConfirmed"] as? Bool == false },
+                  "export only the final wording in order without treating a clear as proof of send")
+        }
+    }
+
+    var draft = FieldDraft(snap(""),source:Policy.chatName)
+    check(draft.observe(snap(original),recentActivity:true) == .changed,"establish ownership of the draft before selection")
+    check(draft.observe(snap(original,location,word.utf16.count),recentActivity:true) == .unchanged,
+          "selecting earlier text leaves the draft intact")
+    let edit = snap(revised,location+replacement.utf16.count)
+    check(draft.measuredChange(edit) == .correction,"a selected word can be replaced in one read")
+    check(draft.measuredChange(snap(revised+"!",location+replacement.utf16.count)) == nil,
+          "a second change outside the selected range cannot borrow the same activity")
+    check(draft.measuredChange(snap("x"+String(revised.dropFirst()),location+replacement.utf16.count)) == nil,
+          "a changed left anchor also invalidates a delayed replacement")
+    check(draft.measuredChange(snap(revised,location+replacement.utf16.count-1)) == nil,
+          "a selection replacement requires the corresponding caret")
+    let prefilled = FieldDraft(snap(original,location,word.utf16.count),source:Policy.chatName)
+    check(prefilled.measuredChange(edit) == nil,"a prefilled composer cannot use delayed whole-draft confirmation")
+    _ = draft.observe(snap(original,0,original.utf16.count),recentActivity:true)
+    check(draft.measuredChange(snap("another message")) == nil,"a wholly unrelated replacement has no anchor")
+    _ = draft.observe(snap(original),recentActivity:true)
+    check(draft.measuredChange(snap(lead+String(repeating:"x",count:24)+word+end,location+24)) == nil,
+          "no large unanchored insertion when the earlier click was not observed")
+}
+
+@MainActor private func returningChatEdits(_ root: URL) throws {
+    step("Exact chat draft returns and blank lines in a prefilled Slack composer")
+    let rect = CGRect(x:25,y:200,width:420,height:70)
+    func key(_ id:pid_t, _ frame:CGRect?, window:pid_t = 133, context:String = "chat", identifier:String? = nil) -> FieldID {
+        FieldID(pid:120,field:AXUIElementCreateApplication(id),context:context,composer:
+            ComposerLocation(window:AXUIElementCreateApplication(window),role:"AXTextArea",identifier:identifier,bounds:frame))
+    }
+    let a=key(140,nil), b=key(141,rect), c=key(142,rect)
+    let lead="The first paragraph is finished."
+    let next=lead+"\nPoint two."
+    let final=next+"\nAfter a second switch."
+    let t=Date()
+    func send(_ r:Recorder,_ id:FieldID,_ text:String,_ ms:Int,_ age:Int,_ pos:Int? = nil,source:String = Policy.chatName) {
+        var s=snap(text,pos)
+        s.activityAge=Double(age)/1000
+        r.observe(.field(id,source,s,age<850),now:(r.trace?.start ?? t).addingTimeInterval(Double(ms)/1000),
+                  input:ProbeRow(event:.field,ageMS:age))
+    }
+    for diagnostic in [true,false] {
+        let base=root.appendingPathComponent("return-\(diagnostic)")
+        let r=Recorder(options:Options(diagnostic ? ["--diagnose"] : ["--record","--no-prompts"]),base:base,simulated:true)
+        r.appear()
+        if diagnostic { r.simulateAccess(true,screen:false); r.confirmSetup() }
+        send(r,a,"\n",0,2500); send(r,a,lead,180,500)
+        r.changeFocus()
+        let id=(diagnostic ? r.freePreview : r.entries).first?.id
+        send(r,a,lead,3100,3420)
+        send(r,a,lead,3350,3670)
+        send(r,a,lead+"\n",3430,3750)
+        send(r,a,lead+"\n\n",3550,3870)
+        send(r,a,lead+"\nP",3670,3990)
+        send(r,a,lead+"\nPo",3810,510)
+        send(r,a,next,3950,650)
+        // The same editor now exposes updated bounds before the switch.
+        send(r,key(140,rect),next,4070,770)
+        r.changeFocus()
+        send(r,b,next,9100,5800)
+        send(r,b,next,9300,6000)
+        send(r,b,next+"\n\n",9410,6110)
+        send(r,b,next+"\nA",9520,6220)
+        send(r,b,next+"\nAf",9640,6340)
+        send(r,b,next+"\nAft",9760,6460)
+        send(r,b,next+"\nAfter",9860,530)
+        send(r,b,final,9960,630)
+        send(r,b,"\n",10060,730)
+        r.stop()
+        let entries=diagnostic ? r.freePreview : r.entries
+        check(entries.map(\.text)==[final] && entries.first?.id==id,"two app switches preserve both initials and one stable ID")
+        if diagnostic {
+            let rows=try CaptureTest.load(base:base,source:.codex)
+            check(rows.compactMap(\.draftReturn) == [.sameEditor,.rebuiltEditor] && DiagnosticReport(rows:rows).text.contains("Draft returns"),
+                  "distinguish reused and recreated editors in the numeric report")
+            check(!rows.contains{$0.outcome == .rejected || $0.event == .finishField && $0.interruption != nil},"no fragmentation")
+        } else {
+            let file=root.appendingPathComponent("returns.jsonl")
+            check(r.finishExport(to:file),"export the resumed draft")
+            let lines=try Data(contentsOf:file).split(separator:10)
+            let row=try lines.first.flatMap { try JSONSerialization.jsonObject(with:Data($0)) as? [String:Any] }
+            check(lines.count == 1 && row?["text"] as? String == final && row?["hasGaps"] as? Bool == false,"one complete revision in export")
+        }
+    }
+    // No reattachment across different windows, changed text, expired
+    // redraw evidence, unanchored controls or a short, common phrase.
+    let cases:[(FieldID,String,String,Int)] = [
+        (key(141,rect,window:134),lead,lead,1500), (key(141,rect,context:"elsewhere"),lead,lead,1500),
+        (key(141,rect,identifier:"another"),lead,lead,1500), (c,lead,"X"+lead.dropFirst(),1500),
+        (c,lead,lead,17000), (c,"Hello","Hello",1500), (key(142,nil),lead,lead,1500),
+        (key(142,rect.offsetBy(dx:90,dy:0)),lead,lead,1500), (b,lead,lead,121000)]
+    for (i,item) in cases.enumerated() {
+        let (other,first,returned,ms)=item
+        let r=Recorder(options:Options(["--record","--no-prompts"]),base:root.appendingPathComponent("different-\(i)"),simulated:true)
+        r.appear()
+        send(r,b,"",0,1400);send(r,b,first,100,560);r.changeFocus()
+        send(r,other,returned,ms,1300);send(r,other,returned+" new",ms+100,550);r.stop()
+        check(r.entries.map(\.text)==[" new",first],"decline an ambiguous return \(i)")
+    }
+
+    let rootSlack=root.appendingPathComponent("slack-lines")
+    let r=Recorder(options:Options(["--record","--no-prompts"]),base:rootSlack,simulated:true)
+    r.appear()
+    let prefill="Before"
+    func slack(_ typed:String,_ ms:Int,_ age:Int,_ marker:Bool=false) {
+        let text=prefill+typed
+        send(r,b,text,ms,age,marker ? text.utf16.count-1:nil,source:"Slack")
+    }
+    slack("",0,2400); slack(" ",100,2500); slack(" o",230,2630); slack(" on",350,520)
+    slack(" one",600,880); slack(" one\n",740,1020); slack(" one\n\n",880,1160,true)
+    slack(" one\n\n",1000,540,true); slack(" one\n\n",1150,690,true); slack(" one\n\n",1290,830,true)
+    slack(" one\nT",1370,910); slack(" one\nT",1420,510); slack(" one\nTwo",1550,640)
+    slack(" one\nTwo\n",1800,890); slack(" one\nTwo\n\n",1947,1037,true)
+    slack(" one\nTwo\n\n",2100,590,true); slack(" one\nTwo\n\n",2260,750,true); slack(" one\nTwo\n\n",2400,890,true)
+    let body=" one\nTwo\n"
+    slack(body+"H",2450,940); slack(body+"Hi",2594,1084); slack(body+"Hit",2678,1168)
+    slack(body+"Hits",2737,26)
+    slack(body+"Hits!",2840,129); r.stop()
+    check(r.entries.map(\.text)==[body+"Hits!"] && r.entries.first?.edit?.basis == .insertion,
+          "keep the first letter after each blank line, exclude pre-existing text and accept continued typing")
+    let file=root.appendingPathComponent("slack-lines.jsonl")
+    check(r.finishExport(to:file),"export edited Slack lines")
+    let data=try Data(contentsOf:file)
+    let lines=data.split(separator:10)
+    let row=try lines.first.flatMap { try JSONSerialization.jsonObject(with:Data($0)) as? [String:Any] }
+    check(lines.count == 1 && row?["text"] as? String == body+"Hits!" && !String(decoding:data,as:UTF8.self).contains(prefill),
+          "neither the original field nor temporary newlines leak into the export")
+    var partial=FieldDraft(snap(prefill),source:"Slack")
+    _=partial.observe(snap(prefill+" chapter"),recentActivity:true)
+    check(partial.measuredChange(snap("Changed chapter")) == nil && partial.measuredChange(snap("Befor")) == nil,
+          "no delayed edit may cross the beginning of a recorded span")
+    let untouched=FieldDraft(snap(prefill),source:"Slack")
+    check(untouched.measuredChange(snap(prefill+" and a long unrelated value")) == nil,
+          "an unconfirmed large change to an existing field cannot start a draft")
+}
+
+// Paired generated images differ only by the shape of a text insertion
+// point. Comparing every pixel also checks that neighboring glyphs survive.
+private func documentCursors() -> (CGImage,OCRResult) {
+    step("Generated document crops, literal letters, descenders and ambiguous strokes")
+    func picture(_ text:String, _ size:CGFloat, width:CGFloat = 0, lines:Int = 1) -> CGImage {
+        let ctx = CGContext(data:nil,width:640,height:180,bitsPerComponent:8,bytesPerRow:0,
+                            space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(gray:1,alpha:1))
+        ctx.fill(CGRect(x:0,y:0,width:640,height:180))
+        ctx.setFillColor(CGColor(gray:0,alpha:1))
+        let font = CTFontCreateWithName("Arial" as CFString,size,nil)
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string:text,attributes:[.font:font]))
+        for n in 0..<lines {
+            let y = CGFloat(125 - 80*n)
+            ctx.textPosition = CGPoint(x:90,y:y)
+            CTLineDraw(line,ctx)
+            if width > 0 {
+                let x = (90 + CGFloat(CTLineGetTypographicBounds(line,nil,nil,nil))).rounded() + 1
+                ctx.fill(CGRect(x:x,y:y-(size*0.24).rounded(),width:width,height:(size*1.21).rounded()))
+            }
+        }
+        return ctx.makeImage()!
+    }
+    func pixels(_ image:CGImage) -> Data { image.dataProvider!.data! as Data }
+    for word in ["Typing on a page","A literal I","A final l","Score is 1","Ending in |","pixel","A complete sentence"] {
+        for size:CGFloat in [16,22,29,32,42] {
+            let plain = DocumentImage.prepare(picture(word,size))
+            let cursor = DocumentImage.prepare(picture(word,size,width:2))
+            check(!plain.filtered && cursor.filtered && pixels(cursor.image) == pixels(plain.image),
+                  "only the extra cursor is removed for \(word) at \(size)")
+        }
+    }
+    check(!DocumentImage.prepare(picture("Several",32,width:2,lines:2)).filtered,"multiple candidates leave the crop intact")
+    check(!DocumentImage.prepare(picture("Wide bar",32,width:10)).filtered,"a thick block is not a blinking cursor")
+    check(!DocumentImage.prepare(picture("",32,width:2)).filtered,"a lone vertical line lacks neighboring text")
+    let image = picture("A literal I",32,width:2)
+    let expected = pixels(DocumentImage.prepare(picture("A literal I",32)).image)
+    var attempts = 0
+    let result = LocalVision.read(image) { crop, level in
+        attempts += 1
+        check(pixels(crop) == expected,"both OCR passes see the clean image")
+        if level == .accurate { throw CocoaError(.fileReadUnknown) }
+        return pages(["Private heading","A literal I"])
+    }
+    check(attempts == 2 && result.filteredCaret && result.retriedAfter != nil,"retry preserves the cursor flag")
+    return (image,result)
+}
+
+@MainActor private func wrappedDocs(_ root: URL) async throws {
+    let (image,result) = documentCursors()
+    step("One Docs estimate through a word wrap, unrelated OCR changes and an idle cursor")
+    let first = "A literal I can be a word"
+    let last = "when a sentence is completed."
+    let expected = first + "\n" + last
+    for testing in [true,false] {
+        let folder = root.appendingPathComponent(testing ? "docs-wrap-test" : "docs-wrap-export")
+        let r = Recorder(options:Options(testing ? ["--diagnose"] : ["--record","--no-prompts"]),base:folder,simulated:true)
+        r.appear()
+        if testing { r.selectTestSource(.docs) }
+        r.simulateAccess(true,screen:true)
+        if testing { r.confirmSetup() }
+        let t = r.trace?.start ?? Date()
+        r.observe(.document(target))
+        r.accept(pages(["Private heading"]),at:t,activity:10,scroll:99)
+        let frame = DocFrame(image:image,time:t.addingTimeInterval(0.3),activity:0.1,scroll:99)
+        r.simulateRecognition(frame,result:result)
+        await r.settleImages()
+        func update(_ time:Double, _ age:Double, _ title:String, _ words:String...) {
+            r.accept(pages([title]+words),at:t.addingTimeInterval(time),activity:age,scroll:99)
+        }
+        update(0.62,0.40,"Private heading",first+" wh")
+        update(0.90,0.64,"Private head1ng",first,"when")
+        update(1.18,0.92,"Private heeding",first,"when a sen")
+        update(1.46,0.65,"Private head1ng",first,"when a sentence is")
+        update(1.74,0.93,"Private heeding",first,"when a sentence is completd")
+        update(2.02,1.21,"Private head1ng",first,"when a sentence is completdI")
+        update(2.30,1.49,"Private head1ng",first,"when a sentence is completdI")
+        update(2.58,0.53,"Private heeding",first,last)
+        update(3.86,1.81,"Private head1ng",first,last+"l")
+        update(4.20,2.15,"Private head1ng",first,last+"1")
+        r.changeFocus()
+        if testing {
+            r.stop()
+            check(r.freePreview.map(\.text) == [expected],"one observed snapshot replaces the typo, excluding the idle glyph. Synthetic output \(r.freePreview.map(\.text))")
+            let stored = try CaptureTest.load(base:folder,source:.docs)
+            let report = DiagnosticReport(rows:stored)
+            check(stored.filter { $0.event == .output }.count == 1 && stored.contains { $0.docLine == .paragraph } &&
+                  stored.contains { $0.docLine == .flicker },"the report identifies the wrap and held cursor without splitting")
+            check(report.docsMetrics.contains("Frames with a likely cursor removed  ·  1"),"cursor count survives recognition and diagnostics")
+            let data = try String(contentsOf:CaptureTest.folder(folder).appendingPathComponent(TestSource.docs.logName),encoding:.utf8)
+            check(!data.contains("Private heading") && !data.contains("literal") && !data.contains("sentence is"),
+                  "the test trace contains decisions without image text")
+            try render(r,"docs-wrap")
+        } else {
+            let url = root.appendingPathComponent("docs-wrap.jsonl")
+            check(r.entries.map(\.text) == [expected] && r.finishExport(to:url),"one estimate in a real project export")
+            if let data = try? Data(contentsOf:url) {
+                let row = try JSONSerialization.jsonObject(with:data) as? [String:Any]
+                check(row?["text"] as? String == expected && row?["kind"] as? String == "document_change" &&
+                      row?["fragments"] as? [String] == [expected] && !String(decoding:data,as:UTF8.self).contains("Private"),
+                      "the exported estimate contains one final paragraph and no original heading")
+                let quality = row?["quality"] as? [String:Any]
+                check(quality?["tier"] as? String == "review" &&
+                      quality?["flags"] as? [String] == ["visual_estimate","authorship_uncertain"],
+                      "an OCR estimate cannot silently enter the direct-message group")
+            }
+        }
+    }
+}
+
+private func paragraphBoundaries() {
+    step("Wrapped estimates respect position, activity, scrolling, limits and prior text")
+    let prefix = "Earlier notes"
+    let addition = " plus a few wor"
+    let prior = pages(["Title",prefix+addition])
+    let next = pages(["T1tle",prefix+" plus a few","words"])
+    check(prior.followingParagraph(addition,to:next) == " plus a few\nwords","a wrapped word excludes preexisting text")
+    let newer = pages(["Tit1e",prefix+" plus a few","words that span two","rows"])
+    let middle = pages(["Tltle",prefix+" plus a few","words that span two ro"])
+    check(middle.followingParagraph(" plus a few\nwords that span two ro",to:newer) == " plus a few\nwords that span two\nrows",
+          "follow a second visual wrap")
+    check(prior.followingParagraph(addition,to:pages(["Other","Changed plus a few","words"])) == nil,
+          "a changed left anchor cannot introduce text")
+    check(prior.followingParagraph(addition,to:pages(["Other",prefix+addition,"Remote"])) == nil &&
+          prior.followingParagraph(addition,to:pages(["Other",prefix+" plus a few","Remote"])) == nil,
+          "an unrelated new row does not count as word wrap")
+    var moved = next.lines
+    moved[2] = Line(text:"words",x:0.32,y:moved[2].y)
+    check(prior.followingParagraph(addition,to:Page(lines:moved)) == nil,"a different text column is not continuation")
+    check(prior.followingParagraph(addition,to:Page(lines:next.lines + [next.lines[1]])) == nil,"ambiguous anchors fail closed")
+    check(prior.followingParagraph(addition,to:pages(["T","Other",prefix+" plus a few","words"])) == nil,
+          "a shifted paragraph cannot supply a matching suffix")
+    let duplicate = pages([prefix+addition,prefix+addition])
+    check(duplicate.followingParagraph(addition,to:next) == nil,"a duplicate suffix needs independent line evidence")
+    check(pages([prefix+" xy"]).followingParagraph(" xy",to:pages([prefix+" no"])) == nil,
+          "a long left anchor cannot authorize a different short suffix")
+    let start = Date()
+    var draft = DocumentDraft(target)
+    @discardableResult func read(_ text:Page, _ offset:Double, _ age:Double, scroll:Double = 99) -> Entry? {
+        draft.accept(page:text,at:start.addingTimeInterval(offset),activity:age,scroll:scroll)
+    }
+    func stage() {
+        draft = DocumentDraft(target)
+        read(pages(["Title",prefix]),0,9)
+        read(prior,0.3,0.05)
+        read(next,0.6,0.05)
+    }
+    func uncertainWrap() {
+        draft = DocumentDraft(target)
+        read(pages(["Title",prefix]),0,9)
+        read(prior,0.3,0.34)
+        read(next,0.58,0.62)
+        check(draft.decision == .held && draft.preview?.text == addition,"a delayed wrap cannot replace the last confirmed text")
+    }
+    uncertainWrap()
+    read(next,0.9,0.05)
+    check(draft.finish()?.text == addition,"a static wrapped row and unrelated activity do not authorize more text")
+    uncertainWrap()
+    let longer = pages(["T1tle",prefix+" plus a few","words here"])
+    let late = read(longer,2.1,0.05)
+    check(late?.text == addition && draft.finish() == nil,"a later event after the wrap deadline cannot claim the row")
+    uncertainWrap()
+    let abandoned = read(longer,0.9,0.05,scroll:0.1)
+    check(abandoned?.text == addition && draft.finish() == nil,"scroll discards an unconfirmed wrap")
+    uncertainWrap()
+    read(longer,0.9,0.05)
+    check(draft.finish()?.text == " plus a few\nwords here","fresh growth can confirm an early wrap")
+    stage()
+    let firstID = draft.preview?.id
+    read(pages(["T1tle",prefix+" plus a few","wordsI"]),2,1.45)
+    check(draft.decision == .held && draft.preview?.id == firstID,"a blink does not replace the paragraph. Signal \(draft.signal), decision \(draft.decision)")
+    read(pages(["T1tle",prefix+" plus a few","words I"]),2.3,0.12)
+    check(draft.preview?.id == firstID && draft.preview?.text == " plus a few\nwords I","a real final I is retained on fresh input")
+    let stopped = read(pages(["Other page"]),2.6,0.05,scroll:0.04)
+    check(stopped?.id == firstID && draft.finish() == nil,"scroll commits one estimate and resets the page")
+    stage()
+    let remote = read(pages(["T1tle",prefix+" plus a few","words written elsewhere"]),3,2.45)
+    check(remote?.text == " plus a few\nwords" && draft.finish() == nil,"an idle remote addition cannot extend a known paragraph")
+    stage()
+    read(pages(["T1tle",prefix+" plus a few","wordsl"]),4,3.45)
+    let expired = read(pages(["T1tle",prefix+" plus a few","wordsl"]),9,8.45)
+    check(expired?.text == " plus a few\nwords" && draft.finish() == nil,"idle cursor activity cannot extend the eight-second limit")
+    stage()
+    read(pages(["T1tle",prefix+" plus a few","words password=hidden"]),0.88,0.05)
+    check(draft.finish() == nil,"a sensitive estimate cannot escape through a wrap")
+}
+
+@MainActor private func multilineSlack(_ root: URL) throws {
+    step("Multiline Slack, delayed edits and paste blocks, draft boundaries and quality tiers")
+    let key = FieldID(pid:97,field:AXUIElementCreateApplication(97),context:"isolated")
+    let base = String(repeating:"Existing notes\n\n",count:8)
+    let block = "The first repeated row\nand the next."
+    let prior = "\n\nA new answer with a correction."
+    let repeated = String(repeating:block,count:3)+"\n"+block
+    let last = "Separate short reply"
+    let start = Date()
+    for offset in [0,1,3] {
+        let r = Recorder(options:Options(["--record","--no-prompts"]),
+                         base:root.appendingPathComponent("slack-test-\(offset)"),simulated:true)
+        r.appear()
+        func send(_ s:String,_ ms:Int,_ age:Int) {
+            let lines = s.filter { $0 == "\n" }.count
+            var value = snap(s,s.utf16.count - min(lines,offset))
+            value.activityAge = Double(age)/1000
+            r.observe(.field(key,"Slack",value,age < 850),now:start.addingTimeInterval(Double(ms)/1000))
+        }
+        send(base,0,12277)
+        send(base+"\n",90,12367)
+        send(base+"\n\n",235,12512)
+        send(base+"\n\n",398,12675)
+        send(base+"\n\nA",547,611)
+        send(base+"\n\nA new",790,854)
+        send(base+"\n\nA new a",891,955)
+        send(base+"\n\nA new an",948,512)
+        send(base+prior.dropLast(2)+"x",1150,714)
+        send(base+prior.dropLast(2),1350,914)
+        send(base+prior.dropLast(),1480,544)
+        send(base+prior,1570,634)
+        send("\n",1700,764)
+        send(String(block.prefix(22)),2400,630)
+        send(String(block.prefix(22)),2810,1040)
+        send(String(block.prefix(23)),2820,1050)
+        send(String(block.prefix(24)),2929,1159)
+        send(String(block.prefix(25)),2986,1216)
+        send(String(block.prefix(25)),3110,1340)
+        send(String(block.prefix(26)),3198,1428)
+        send(String(block.prefix(27)),3358,588)
+        send(block,3480,710)
+        send(block+block,3610,840)
+        let triple = block+block+block
+        send(block+block,4150,1380)
+        send(triple,4247,1477)
+        send(triple,4283,513)
+        send(triple,4930,1160)
+        send(triple+"\n\n",5000,1230)
+        send(triple+"\n\n",5220,1450)
+        send(repeated,5380,610)
+        send("\n",5510,740)
+        send(last,5680,510)
+        send("\n",5830,660)
+        r.changeFocus()
+        let items = r.entries.reversed().map { $0 }
+        check(items.map(\.text) == [prior,repeated,last],"Slack preserves three exact texts with caret offset \(offset). Sizes \(items.map{$0.text.count})")
+        check(items.map(\.edit?.basis) == [.insertion,.draft,.draft] && items.allSatisfy { $0.edit?.end == .cleared },
+              "no prefill, no splice across a clear and no false boundary")
+        let file = root.appendingPathComponent("multiline-\(offset).jsonl")
+        check(r.finishExport(to:file),"export revised multiline messages")
+        let data = try Data(contentsOf:file)
+        let rows = try data.split(separator:10).map { try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any] }
+        let quality = rows.compactMap { $0["quality"] as? [String:Any] }
+        check(rows.compactMap { $0["text"] as? String } == [prior,repeated,last] &&
+              rows.allSatisfy { $0["submissionConfirmed"] as? Bool == false } &&
+              !String(decoding:data,as:UTF8.self).contains("Existing notes"),"exclude old writing and preserve every repeat without inferring a send")
+        check(quality.compactMap { $0["tier"] as? String } == ["review","draft_candidate","draft_candidate"] &&
+              quality.first?["flags"] as? [String] == ["partial_field"],"separate prefilled edits from whole draft candidates")
+    }
+    let folder = root.appendingPathComponent("slack-clear")
+    let r = Recorder(options:Options(["--diagnose"]),base:folder,simulated:true)
+    r.appear()
+    r.selectTestSource(.slack)
+    r.simulateAccess(true,screen:false)
+    r.confirmSetup()
+    let t = r.trace!.start
+    func send(_ s:String,_ ms:Int,_ age:Int) {
+        var value = snap(s)
+        value.activityAge = Double(age)/1000
+        r.observe(.field(key,"Slack",value,age < 850),now:t.addingTimeInterval(Double(ms)/1000))
+    }
+    let lead = "First reply"
+    send("",0,1200); send(lead,130,510); send("",260,640)
+    for (i,suffix) in ["d","xyz","e"].enumerated() {
+        let ms = 500 + i*1000
+        send("Another",ms,507)
+        send("Another good",ms+120,627)
+        send("Another good wor",ms+250,757)
+        send("Another good wor"+suffix,ms+478,985)
+        send("",ms+582,i == 2 ? 20 : 589)
+    }
+    r.stop()
+    check(r.freePreview.map(\.text) == [lead,"Another good word","Another good wor","Another good wor"],
+          "only a single final character with an independent preceding activity timestamp can be recovered")
+    let tiers = r.freePreview.map { WritingRecord(observations:[$0]).quality }
+    check(tiers.count == 4 && tiers[1].flags == [.finalAtClear] && tiers.dropFirst().allSatisfy { $0.tier == .review },
+          "uncertainty at clear is retained for downstream selection")
+    let report = DiagnosticReport(rows:try CaptureTest.load(base:folder,source:.slack))
+    check(report.summary.contains("Draft candidates 1  ·  Review 3"),"tests and export share the same quality rules")
+    try render(r,"slack-quality")
+    let unknown = FieldDraft(snap(base,base.utf16.count-1),source:"Slack")
+    check(unknown.measuredChange(snap(base+block)) == nil,"a stale caret cannot authorize an initial large append to a prefill")
+    var known = FieldDraft(snap("\n"),source:"Slack")
+    _ = known.observe(snap(block),recentActivity:true)
+    check(known.measuredChange(snap(block+"AB",1)) == nil,"an arbitrary distant caret cannot confirm a delayed append")
+    check(known.measuredChange(snap("unrelated replacement")) == nil,"a new field value is not an extension")
+    let many = String(repeating:block+"\n",count:6)
+    let starting = snap(many+"\n",many.utf16.count-5)
+    let pasted = snap(many+block,many.utf16.count+block.utf16.count-6)
+    check(known.appendsToPending(pasted,after:starting),"a long multiline append tolerates a caret offset supported by visible breaks")
+    check(!known.appendsToPending(snap("Other"+many+block),after:starting),"every previous row must still match")
+    check(!unknown.appendsToPending(pasted,after:starting),"a delayed paste cannot start a draft on pre-existing text")
+}
+
+private func exportQuality() {
+    step("Separate submission evidence, complete drafts, partial observations and OCR")
+    func assess(_ method:Entry.Method,_ text:String,_ edit:EditSummary?=nil) -> WritingRecord.Quality {
+        let entry = Entry(id:UUID(),source:"Example",method:method,startedAt:Date(),updatedAt:Date(),fragments:[text],edit:edit)
+        return WritingRecord(observations:[entry]).quality
+    }
+    check(assess(.codex,"Submitted").tier == .submitted && assess(.prompt,"Submitted").tier == .submitted,
+          "complete local prompt records have submission evidence")
+    check(assess(.prompt,"See [Pasted text #2 +32 lines]").flags == [.placeholder],"a placeholder does not stand in for a complete prompt")
+    check(assess(.field,"Text",EditSummary(basis:.draft,revisions:9,end:.export)).flags == [.noClear],
+          "an open draft at export cannot count as a complete message")
+    check(assess(.field,"Text",EditSummary(basis:.replacement,revisions:7,end:.cleared)).flags == [.replaced],
+          "replacing a prefill stays distinct from a blank start")
+    check(assess(.field,"Text",EditSummary(basis:.draft,revisions:8,end:.gap)).flags == [.interrupted] &&
+          assess(.field,"Legacy").flags == [.fragments],"interruptions and legacy values need review")
+    let visual = assess(.docs,"A clear and perfectly written paragraph.")
+    check(visual.tier == .review && visual.flags == [.visualEstimate,.uncertainAuthor],"well-formed OCR text is still an estimate")
+}
+
+private func noisyParagraphs() {
+    step("Docs block confirmation, cursor jitter, missing rows and intentional duplicates")
+    let t = Date()
+    var draft = DocumentDraft(target)
+    let original = ["Original notes","Other writing"]
+    let first = "Welcome back"
+    let addition = ["A useful example","Twice on purpose","Twice on purpose","One more line"]
+    let before = original+[first]
+    let block = before+addition
+    let final = ([first]+addition).joined(separator:"\n")
+    @discardableResult func send(_ lines:[String], _ time:Double, _ age:Double = 0.07, scroll:Double = 99) -> Entry? {
+        draft.accept(page:pages(lines),at:t.addingTimeInterval(time),activity:age,scroll:scroll)
+    }
+    func stage() {
+        draft = DocumentDraft(target)
+        send(original,0,5)
+        send(original+["well"],0.7,0.56)
+        send(original+["Welco"],0.99,0.85)
+        send(original+["Welcome"],1.27,0.63)
+        send(before,1.58,0.51)
+        check(draft.preview?.text == first && draft.signal == .recent,"a changing cursor and capitalization keep the start")
+    }
+    stage()
+    let id = draft.preview?.id
+    send(block,1.89)
+    check(draft.preview?.text == first && draft.lineEvidence == .blockWaiting,"a single snapshot of a new block stays provisional")
+    send(block,2.14)
+    check(draft.lineEvidence == .blockConfirmed && draft.preview?.id == id && draft.preview?.text == final,
+          "an anchored second reading preserves intentional repetitions")
+    var revised = block
+    revised[0] = "0riginal notes"
+    revised[revised.count-1] += " with changes"
+    send(revised,2.45)
+    check(draft.preview?.text == final+" with changes","continue the bottom line without echoing the old page")
+    revised[revised.count-1] = "One more"
+    send(revised,2.71)
+    check(draft.finish()?.text == String(final.dropLast(5)),"a confirmed tail deletion can cross several letters")
+    stage()
+    send(block,1.89)
+    check(draft.finish()?.text == first,"a focus boundary cannot confirm a single large paste")
+    stage()
+    send(block,1.89)
+    let scrolled = send(block,2.17,0.05,scroll:0.1)
+    check(scrolled?.text == first && draft.finish() == nil,"scroll cancels an unconfirmed block")
+    stage()
+    send(block,1.89)
+    let expired = send(block,3.07)
+    check(expired?.text == first && draft.finish() == nil,"no late confirmation of a stale observation")
+    stage()
+    send(block,1.89)
+    let changed = send(before+["Other author","New material"],2.16)
+    check(changed?.text == first && draft.finish() == nil,"conflicting readings cannot be joined by timing")
+    stage()
+    send(block,1.89)
+    send(block+["token=private"],2.12)
+    check(draft.finish() == nil,"a sensitive page cancels the estimate")
+    stage()
+    send(block,4.4,3.33)
+    check(draft.finish()?.text == first,"unrelated activity on the page does not authorize new lines")
+    check(pages(before).extendedBlock(first,to:pages(["Old","Other writing",first]+addition)) == nil,
+          "a new viewport invalidates an appended block")
+    var shifted = pages(block).lines
+    shifted[4] = Line(text:shifted[4].text,x:0.51,y:shifted[4].y)
+    check(pages(before).extendedBlock(first,to:Page(lines:shifted)) == nil,"a second column is not part of the draft")
+    check(pages(before).extendedBlock(first,to:pages(before+Array(repeating:"Unrelated",count:9))) == nil,
+          "bound the number of new rows at once")
+
+    draft = DocumentDraft(target)
+    send(original,0,4)
+    send(original+["Keep the first line"],0.3)
+    send(original+["Keep the first line","another line"],0.6)
+    let stageID = draft.preview?.id
+    let noisy = ["0riginal notes","Other writing","Keep the first line"]
+    send(noisy,0.88)
+    send(noisy,1.17)
+    check(draft.lineEvidence == .missingRow && draft.preview?.id == stageID,"two missing OCR rows preserve the last reliable frame")
+    send(noisy+["Another line with more text"],1.45)
+    check(draft.finish()?.text == "Keep the first line\nAnother line with more text","resume from the full observed paragraph after OCR loss")
+    draft = DocumentDraft(target)
+    send(original,0,3)
+    send(original+["Some notes"],0.3)
+    send(original+["Some notes","Second line"],0.6)
+    send(original,0.9)
+    check(draft.finish() == nil,"a clean deletion back to the initial page still removes the estimate")
+}
+
 @main struct Checks {
     @MainActor static func main() async throws {
         umask(0o077)
@@ -2178,9 +3022,18 @@ private func lineEvidenceChecks() {
         try composerRetries(root)
         try activityBursts(root)
         try delayedChatSignal(root)
+        try longChatDrafts(root)
+        try measuredChatEdits(root)
+        try interiorChatEdits(root)
+        try returningChatEdits(root)
+        try multilineSlack(root)
+        exportQuality()
         try composerCorrections(root)
         try delayedDocs(root)
         try repeatedDocs(root)
+        try await wrappedDocs(root)
+        paragraphBoundaries()
+        noisyParagraphs()
         lineEvidenceChecks()
         documentInterruptions()
         try await queuedImages(root)

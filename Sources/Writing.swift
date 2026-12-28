@@ -142,6 +142,10 @@ struct Vault {
 struct Snapshot {
     let value: String
     let selection: NSRange
+    // Only the elapsed activity time already used by the chat reader.
+    // Nil means we cannot distinguish a delayed signal from another poll.
+    static let recentActivityWindow: TimeInterval = 0.85
+    var activityAge: TimeInterval? = nil
     var valid: Bool {
         let length = value.utf16.count
         return length <= 250_000 && selection.location >= 0 && selection.location <= length &&
@@ -177,6 +181,7 @@ struct FieldDraft {
     private var marker: String?
     private(set) var basis: EditSummary.Basis
     private(set) var revisions = 0
+    private(set) var lastEditAtClear = false
     init(_ initial: Snapshot, source: String) {
         let padding = (source == Policy.chatName || source == "Slack") ? initial.emptyMarker : nil
         marker = padding
@@ -185,8 +190,9 @@ struct FieldDraft {
         self.source = source
     }
     enum Result { case unchanged, changed, boundary, rejected }
-    func matches(_ raw: Snapshot) -> Bool {
-        raw.valid && old.value.utf16.elementsEqual(raw.removingMarker(marker).value.utf16)
+    func matches(_ raw: Snapshot, after prior: Snapshot? = nil) -> Bool {
+        let before = prior?.removingMarker(marker) ?? old
+        return raw.valid && before.value.utf16.elementsEqual(raw.removingMarker(marker).value.utf16)
     }
     func growsAtEnd(_ raw: Snapshot, after previous: Snapshot? = nil, limit: Int) -> Bool {
         guard raw.valid, raw.selection.length == 0 else { return false }
@@ -195,6 +201,16 @@ struct FieldDraft {
         let a = before.value.utf16, b = next.value.utf16
         return before.valid && before.selection.length == 0 && (1...limit).contains(b.count-a.count) &&
             b.starts(with:a) && b.count - next.selection.location <= 4
+    }
+
+    // A prefix check on normalized values keeps a real blank line but
+    // ignores the empty paragraph marker already observed in this editor.
+    func appendsToPending(_ raw: Snapshot, after previous: Snapshot) -> Bool {
+        guard source == "Slack", basis.wholeComposer,
+              measuredChange(raw,after:previous) == .addition else { return false }
+        let next = raw.removingMarker(marker)
+        let prior = previous.removingMarker(marker)
+        return nearSlackEnd(next) && next.value.utf16.starts(with:prior.value.utf16)
     }
 
     // A stalled activity reading can also coincide with a backspace. Only
@@ -207,6 +223,119 @@ struct FieldDraft {
               let span = spans.last, NSMaxRange(span) == length, n >= span.location,
               (1...limit).contains(length-n) else { return false }
         return old.value.utf16.starts(with:next.value.utf16)
+    }
+
+    // A longer wait is only for an established run of edits at the end of
+    // this composer. It cannot be used to start a draft or cross its baseline.
+    func hasActiveTail(at now: Date) -> Bool {
+        guard revisions >= 3, let last, (0...1.2).contains(now.timeIntervalSince(last)),
+              spans.count == 1, let owned = spans.first, owned.length >= 8 else { return false }
+        let end = old.value.utf16.count
+        return NSMaxRange(owned) == end && old.selection == NSRange(location:end,length:0)
+    }
+    func correctsOwnTail(_ raw: Snapshot) -> Bool {
+        let next = raw.removingMarker(marker)
+        let a = old.value.utf16, b = next.value.utf16
+        guard let owned = spans.last, NSMaxRange(owned) == a.count, owned.length >= 4,
+              b.count == a.count, next.selection == NSRange(location:b.count,length:0) else { return false }
+        let unchanged = a.commonPrefixCount(with:b)
+        return unchanged >= owned.location && (1...3).contains(a.count - unchanged)
+    }
+
+    // Slack can count line separators differently in the AX value and
+    // caret. Only use this hint for a proven tail change in the same field.
+    // An off-by-one caret is common even without a visible newline.
+    private func nearSlackEnd(_ value: Snapshot) -> Bool {
+        guard source == "Slack", value.valid, value.selection.length == 0 else { return false }
+        let distance = value.value.utf16.count - value.selection.location
+        if distance <= 1 { return true }
+        guard distance <= 32 else { return false }
+        var budget = 1
+        for unit in value.value.utf16 where unit == 10 || unit == 13 || unit == 0x200b {
+            budget += 1
+            if budget >= distance { return true }
+        }
+        return false
+    }
+
+    // Check the actual edit against both the last confirmed value
+    // and any candidate already waiting for an activity signal.
+    func measuredChange(_ raw: Snapshot, after prior: Snapshot? = nil,
+                        limit: Int = Guard.maxText, allowLag: Bool = false) -> ComposerRetry.Change? {
+        guard raw.valid, raw.selection.length == 0, raw.emptyMarker == nil else { return nil }
+        let before = prior?.removingMarker(marker) ?? old
+        let next = raw.removingMarker(marker)
+        let slackEnd = nearSlackEnd(before) && nearSlackEnd(next)
+        // A draft first seen with text may already have one confirmed
+        // insertion. Allow retries only inside that span. Both untouched
+        // sides must still match, and this never changes its basis.
+        if !basis.wholeComposer, revisedSpan(in:next) == nil {
+            // Before the first confirmed span, only a short append
+            // beyond the observed end is eligible. Never import prefill.
+            guard revisions == 0, spans.isEmpty else { return nil }
+            let shortAppend = slackEnd && nearSlackEnd(old) &&
+                (1...12).contains(next.value.utf16.count - old.value.utf16.count) &&
+                next.value.utf16.starts(with:old.value.utf16)
+            guard shortAppend || (old.selection.location == old.value.utf16.count &&
+                                  growsAtEnd(raw,limit:12)) else { return nil }
+        }
+        let a = before.value.utf16, b = next.value.utf16
+        let delta = b.count - a.count
+        guard abs(delta) <= limit else { return nil }
+        let shared = a.commonPrefixCount(with:b)
+        let selection = before.selection, caret = next.selection.location
+        // Rich text may expose a terminal paragraph marker just after
+        // the caret. Recognize that position without stripping any text
+        // from a composer whose empty state we did not observe.
+        let atMarker = caret + 1 == b.count && b.last.map { [10,13,0x200b,0xfeff].contains($0) } == true
+        // AX can report a new value with the previous caret for one
+        // frame. Let it wait, but require a settled caret to confirm.
+        let lagging = allowLag && delta > 0 && caret == a.count
+        if slackEnd {
+            if shared == a.count && delta > 0 { return .addition }
+            if shared == b.count && delta < 0 { return .deletion }
+            if (1...3).contains(a.count - shared), (1...3).contains(b.count - shared),
+               shared >= 4, shared >= (spans.last?.location ?? a.count) { return .correction }
+            // A placeholder for a blank paragraph may become the first
+            // letter without changing the total length.
+            if shared >= 4, shared == a.count - 1, (1...12).contains(b.count-shared),
+               let last = a.last, [10,13,0x200b,0xfeff].contains(last) { return .correction }
+        }
+        if selection.length == 0, a.count - selection.location <= 1, caret == b.count || atMarker || lagging {
+            if shared == a.count && delta > 0 { return .addition }
+            if shared == b.count && delta < 0 { return .deletion }
+            if shared >= 4, (1...12).contains(a.count - shared), (1...6).contains(b.count - shared) {
+                return .correction
+            }
+            return nil
+        }
+
+        // A single replacement ends at the new caret. Everything after
+        // it must still be the exact old suffix, even for repeated words.
+        let right = caret - delta
+        guard right >= 0, right <= a.count,
+              a.dropFirst(right).elementsEqual(b.dropFirst(caret)) else { return nil }
+        let start: Int
+        if selection.length > 0 {
+            guard NSMaxRange(selection) == right, selection.location <= caret,
+                  selection.location <= shared else { return nil }
+            start = selection.location
+        } else {
+            start = min(shared, right, caret)
+            let removed = right - start, added = caret - start
+            if selection.location != right && selection.location != start {
+                // A click can land between polls. Only infer a small,
+                // one-direction edit with intact text on both sides.
+                guard start >= 4, b.count - caret >= 4, removed + added <= 16,
+                      removed == 0 || added == 0 else { return nil }
+            } else if removed > 0 && added > 0 {
+                guard removed <= 12, added <= 12 else { return nil }
+            }
+        }
+        guard start + (b.count - caret) >= 4, start < right || start < caret else { return nil }
+        if start == right { return .addition }
+        if start == caret { return .deletion }
+        return .correction
     }
 
     // A nonempty first read may be a hint or a prefilled draft. Never
@@ -312,7 +441,8 @@ struct FieldDraft {
         let hi = NSMaxRange(old.selection)
         var right = hi
         // Both snapshots can report a caret one polling interval behind.
-        let nearEnd = lo == before.length || end == after.length || (lo == 0 && end == 0) ||
+        let nearEnd = (nearSlackEnd(old) && nearSlackEnd(next)) ||
+            lo == before.length || end == after.length || (lo == 0 && end == 0) ||
             (before.length - lo <= 8 && after.length - end <= 8)
         // Some rich editors expose a stationary line break or zero-width
         // marker *after* the caret. Preserve it instead of splitting the draft.
@@ -359,6 +489,9 @@ struct FieldDraft {
         }
         return commit(next,at:now)
     }
+    mutating func finishTail(_ final: Snapshot, at time: Date) {
+        if observe(final,recentActivity:true,now:time) == .changed { lastEditAtClear = true }
+    }
     private mutating func commit(_ next: Snapshot, at now: Date) -> Result {
         old = next
         revisions += 1
@@ -371,21 +504,26 @@ struct FieldDraft {
     var fragments: [String] { spans.map { (old.value as NSString).substring(with: $0) } }
     var entry: Entry? {
         guard !blocked, let start, let last else { return nil }
-        let summary = EditSummary(basis:basis,revisions:revisions,end:.editing)
+        let summary = EditSummary(basis:basis,revisions:revisions,end:.editing,
+                                  lastEditAtClear:lastEditAtClear ? true : nil)
         let record = Entry(id:id,source:source,method:.field,startedAt:start,updatedAt:last,fragments:fragments,edit:summary)
         return record.valid ? record : nil
     }
 }
 
-// Hold one uncertain observation only in memory. Neither a repeated value
-// nor a timer can authorize it. A later independently eligible edit in the
-// same focused composer must show the actual text, with the original anchor.
+// Hold one uncertain observation only in memory. A repeated value or
+// timer alone cannot authorize it. Confirmation needs new activity in
+// the same focused composer, with the original draft still anchored.
 struct ComposerRetry {
-    enum Decision { case wait, resume, replacement, split }
-    enum Change: String, Codable { case addition, deletion, replacement, inconsistent }
+    enum Decision { case wait, resume, replacement, finalAppend, split }
+    enum Change: String, Codable { case addition, deletion, correction, replacement, inconsistent }
     let change: Change
     private(set) var sample: Snapshot
+    private let priorActivity: Date?
     private var activityReturned = false
+    private let activeTail: Bool
+    private var renewedInPlace = false
+    private var lastRead: Date
     let time: Date
     let reason: EditSummary.Interruption
 
@@ -394,13 +532,26 @@ struct ComposerRetry {
               !draft.blocked, draft.old.valid, snap.valid, snap.emptyMarker == nil,
               snap.selection.length == 0, snap.value.utf8.count <= Guard.maxText,
               !Guard.suspect(snap.value) else { return nil }
+        activeTail = reason == .activity && draft.hasActiveTail(at:now)
+        lastRead = now
+        if reason == .activity, let age = snap.activityAge, age.isFinite, age >= Snapshot.recentActivityWindow,
+           let kind = draft.measuredChange(snap,allowLag:true) {
+            priorActivity = now.addingTimeInterval(-age)
+            change = kind
+            sample = snap
+            time = now
+            self.reason = reason
+            return
+        }
+        priorActivity = nil
         if (reason == .activity || reason == .value) && draft.couldStartReplacement(snap) {
             change = .replacement
         } else {
             switch reason {
             case .activity:
                 if draft.growsAtEnd(snap,limit:3) { change = .addition }
-                else if draft.deletesOwnTail(snap,limit:3) { change = .deletion }
+                else if draft.deletesOwnTail(snap,limit:activeTail ? 12 : 3) { change = .deletion }
+                else if activeTail && draft.correctsOwnTail(snap) { change = .correction }
                 else { return nil }
             case .value:
                 guard let last = draft.last, now.timeIntervalSince(last) <= 0.45 else { return nil }
@@ -414,16 +565,72 @@ struct ComposerRetry {
     }
 
     mutating func decision(_ next: Snapshot, draft: FieldDraft, recent: Bool, now: Date) -> Decision {
+        if let priorActivity {
+            // The editor can update several times before macOS advances
+            // its elapsed-activity clock. Bound both the entire wait and
+            // the gap between reads. Never extend the original deadline.
+            guard (0...0.65).contains(now.timeIntervalSince(time)),
+                  (0...0.25).contains(now.timeIntervalSince(lastRead)),
+                  next.valid, next.selection.length == 0,
+                  let age = next.activityAge, age.isFinite, age >= 0 else { return .split }
+            if draft.matches(next) { return .resume }
+            // A fresh activity timestamp can arrive with a clear. Only
+            // corroborate one visible final character in an established
+            // Slack draft, with an event that predates the clear. This
+            // never confirms a send and is explicitly marked for review.
+            if next.emptyMarker != nil, recent, age < Snapshot.recentActivityWindow,
+               draft.source == "Slack", draft.basis == .draft, draft.revisions >= 3,
+               draft.old.value.utf16.count >= 8, change == .addition,
+               let last = draft.last, (0...0.35).contains(time.timeIntervalSince(last)),
+               now.timeIntervalSince(time) <= 0.25,
+               sample.value.utf16.starts(with:draft.old.value.utf16),
+               sample.value.count == draft.old.value.count + 1,
+               draft.measuredChange(sample,limit:2) == .addition {
+                let event = now.addingTimeInterval(-age)
+                if event.timeIntervalSince(priorActivity) > 0.1,
+                   (-0.55...0).contains(event.timeIntervalSince(time)) { return .finalAppend }
+            }
+            guard next.value.utf8.count <= Guard.maxText, !Guard.suspect(next.value),
+                  draft.measuredChange(next,allowLag:!recent) != nil else { return .split }
+            // The empty paragraph marker can appear a frame after the
+            // text. Compare normalized values, just as commit does.
+            let repeated = draft.matches(next,after:sample)
+            // A delayed newline can be followed by an entire pasted
+            // paragraph. Only a literal append after the pending value,
+            // in a known draft and with fresh activity, can exceed 12.
+            guard repeated || draft.measuredChange(next,after:sample,limit:12) != nil ||
+                    (recent && draft.appendsToPending(next,after:sample)) else { return .split }
+            if recent {
+                // A stable value needs a signal near the first change.
+                // A new, compatible edit can also confirm a growing run.
+                let signal = now.addingTimeInterval(-age)
+                let offset = signal.timeIntervalSince(time)
+                guard age < Snapshot.recentActivityWindow, signal.timeIntervalSince(priorActivity) > 0.1,
+                      offset >= -0.55, offset <= 0.1 || !repeated else { return .split }
+                return .resume
+            }
+            lastRead = now
+            sample = next
+            return .wait
+        }
         // A delayed activity update often arrives on a poll between two
         // real edits. It can keep a short addition pending, never commit it.
-        // Both deadlines are anchored to the first uncertain observation.
+        // A second stale poll must not undo an earlier renewal. Require a
+        // continuous sequence of reads, and keep the original hard deadline.
         let starting = change == .replacement || (change == .addition && draft.old.value.isEmpty && draft.revisions == 0)
-        let deadline = starting || (activityReturned && recent) ? 0.60 : 0.35
+        let ordinary = starting || (activityReturned && recent) ? 0.60 : 0.35
+        let deadline = renewedInPlace ? 1.25 : ordinary
         guard (0...deadline).contains(now.timeIntervalSince(time)), next.valid else { return .split }
+        if renewedInPlace {
+            guard (0...0.35).contains(now.timeIntervalSince(lastRead)), next.selection.length == 0,
+                  next.selection.location == next.value.utf16.count else { return .split }
+        }
+        lastRead = now
         if draft.matches(next) { return .resume }
         if sample.value.utf16.elementsEqual(next.value.utf16) {
             activityReturned = change == .addition && recent && next.selection == sample.selection &&
                 next.selection.location == next.value.utf16.count
+            if activeTail && activityReturned { renewedInPlace = true }
             return .wait
         }
         activityReturned = false
@@ -438,6 +645,15 @@ struct ComposerRetry {
             sample = next
             return .wait
         }
+        if change == .correction {
+            // A same-length correction sometimes precedes the activity
+            // signal. Only a subsequent append can confirm that correction.
+            guard draft.growsAtEnd(next,after:sample,limit:9) else { return .split }
+            if recent { return .resume }
+            guard next.value.utf16.count <= draft.old.value.utf16.count + 3 else { return .split }
+            sample = next
+            return .wait
+        }
         if change == .deletion {
             if recent && draft.growsAtEnd(next,after:sample,limit:9) { return .resume }
             guard draft.deletesOwnTail(next,limit:recent ? 12 : 3),
@@ -448,12 +664,18 @@ struct ComposerRetry {
         }
         if !recent {
             // The activity signal can lag several consecutive field changes.
-            // Keep one provisional prefix, retaining the ORIGINAL deadline
-            // and the three-unit total limit from the last confirmed value.
-            guard reason == .activity, draft.growsAtEnd(next,limit:3),
+            // A previously renewed burst may have a second short addition.
+            // Do not move the deadline or persist either provisional value.
+            guard reason == .activity, draft.growsAtEnd(next,limit:renewedInPlace ? 6 : 3),
                   draft.growsAtEnd(next,after:sample,limit:3) else { return .split }
             sample = next
             return .wait
+        }
+        if activeTail && change == .addition {
+            // Backspacing through a tentative addition is still an edit of
+            // this draft. Use only the current, independently eligible value.
+            if draft.deletesOwnTail(next,limit:12) { return .resume }
+            if draft.growsAtEnd(next,limit:6), draft.growsAtEnd(sample,after:next,limit:6) { return .resume }
         }
         guard draft.growsAtEnd(next,limit:12) else { return .split }
         if reason == .activity && !draft.growsAtEnd(next,after:sample,limit:9) { return .split }

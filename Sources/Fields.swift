@@ -75,6 +75,16 @@ struct FieldID: Equatable {
         guard pid == other.pid, context == other.context, let composer, let candidate = other.composer else { return false }
         return composer.matches(candidate)
     }
+    // The caller also requires an exact match to an unexpired, saved
+    // draft. A live editor can move or lose its geometry while unfocused.
+    // A rebuilt one needs a second anchor in the same window.
+    func matchesReturningEditor(_ other: FieldID, allowRedraw: Bool) -> Bool {
+        guard pid == other.pid, context == other.context,
+              let a = composer, let b = other.composer, CFEqual(a.window,b.window),
+              a.role == b.role, (a.identifier ?? "") == (b.identifier ?? "") else { return false }
+        if CFEqual(field,other.field) { return true }
+        return allowRedraw && (a.identifier?.isEmpty == false || a.matches(b))
+    }
     static func == (lhs: FieldID, rhs: FieldID) -> Bool {
         guard lhs.pid == rhs.pid, lhs.context == rhs.context, CFEqual(lhs.field,rhs.field) else { return false }
         switch (lhs.composer,rhs.composer) {
@@ -367,7 +377,7 @@ struct FieldReader {
             probe?.row.fallbackCaret = true
             range = NSRange(location:value.utf16.count,length:0)
         } else { return .idle("Field does not expose its caret") }
-        let snap = Snapshot(value:value,selection:range)
+        var snap = Snapshot(value:value,selection:range)
         guard snap.valid else { return .idle("Waiting for a stable field") }
         var key = FieldID(pid:pid,field:editor,context:context)
         if composer, let window = editor.child("AXWindow") ?? app.child("AXFocusedWindow") {
@@ -375,8 +385,9 @@ struct FieldReader {
                 identifier:editor.string("AXDOMIdentifier") ?? editor.string("AXIdentifier"),bounds:editor.rect)
         }
         let age = activityAge
+        if composer { snap.activityAge = age }
         probe?.row.ageMS = ProbeRow.milliseconds(age)
-        return .field(key,source,snap,age < 0.85)
+        return .field(key,source,snap,age < Snapshot.recentActivityWindow)
     }
 }
 

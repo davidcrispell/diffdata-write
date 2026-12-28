@@ -189,6 +189,20 @@ struct Dashboard: View {
         return LazyVStack(alignment:.leading,spacing:10) {
             if r.trace?.previewCleared == true {
                 Text("The preview was cleared for privacy.").foregroundStyle(quiet)
+            } else if r.live, r.diagnosticSource != .docs {
+                if let initial = r.trace?.initialCharacters {
+                    if r.testChatReady && items.isEmpty {
+                        Label("Empty draft detected. Ready to type.",systemImage:"checkmark.circle")
+                            .foregroundStyle(green)
+                    } else if items.isEmpty && initial == 0 {
+                        Text("Waiting for a chat draft…").foregroundStyle(quiet)
+                    } else {
+                        Text(DiagnosticReport.baselineNote(initial)).font(.system(size:12))
+                            .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+                    }
+                } else {
+                    Text("Waiting for a chat draft…").foregroundStyle(quiet)
+                }
             } else if items.isEmpty && r.live {
                 Text("Waiting for new writing…").foregroundStyle(quiet)
             }
@@ -198,6 +212,10 @@ struct Dashboard: View {
                     HStack {
                         Text("Record \(index + 1)").fontWeight(.medium)
                         if item.method == .docs { Text("·  OCR estimate") }
+                        else if !r.live {
+                            let tier = WritingRecord(observations:[item]).quality.tier
+                            Text(tier == .draftCandidate ? "·  Draft candidate" : "·  Needs review")
+                        }
                         Spacer()
                         Text("\(item.text.count) \(item.text.count == 1 ? "character" : "characters")")
                             .monospacedDigit()
@@ -243,7 +261,7 @@ struct Dashboard: View {
                             .fixedSize(horizontal:false,vertical:true).padding(.top,18)
                         Text(r.diagnosticSource == .docs ?
                              "Give OCR a moment before and after typing. Estimates can include a collaborator’s edits." :
-                             "Try edits and corrections. You don’t need to send anything.")
+                             "For a complete draft, focus an empty message box and wait for Ready to type. Sending is optional.")
                             .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true).padding(.top,6)
                     } else {
                         let destination = r.diagnosticSource == .docs ? "a blank Google Doc" :
@@ -277,6 +295,9 @@ struct Dashboard: View {
                                         if trace.source == .docs {
                                             Text(DiagnosticReport(rows:trace.rows).docsMetrics.joined(separator:"\n"))
                                                 .font(.system(size:12)).monospacedDigit().lineSpacing(4)
+                                                .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+                                        } else if let changes = DiagnosticReport(rows:trace.rows).largeEdits {
+                                            Text(changes).font(.system(size:12)).monospacedDigit()
                                                 .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
                                         }
                                         freeTestPreview

@@ -79,6 +79,7 @@ struct ProbeRow: Codable {
     var ageMS: Int?
     var reportedCount: Int?
     var directCount: Int?
+    var initialCharacters: Int?
     var directPrefix: Int?
     var fallbackCaret: Bool?
     var length: Int?
@@ -87,6 +88,8 @@ struct ProbeRow: Codable {
     var selection: Int?
     var recent: Bool?
     var newField: Bool?
+    enum DraftReturn: String, Codable { case sameEditor, rebuiltEditor, changedText, differentEditor, unavailable }
+    var draftReturn: DraftReturn?
     var continued: Bool?
     var sameComposer: Bool?
     var anchored: Bool?
@@ -95,16 +98,19 @@ struct ProbeRow: Codable {
     var interruption: EditSummary.Interruption?
     var retryResumed: Bool?
     var retryChange: ComposerRetry.Change?
+    var largeEdit: Int?
     var docActivity: DocumentDraft.Activity?
     var docDecision: DocumentDraft.Decision?
     var docLine: DocumentDraft.LineEvidence?
     var draftLength: Int?
     var retriedAfter: OCRIssue?
     var ocrIssue: OCRIssue?
+    var filteredCaret: Bool?
     var failure: Failure?
     var end: EditSummary.End?
     var exact: Bool?
     var outputID: Int?
+    var tier: WritingRecord.Quality.Tier?
     // An offset into the fixed public sentence, never a field or document.
     var outputStart: Int?
     var lines: Int?
@@ -137,6 +143,7 @@ final class ProbeRead {
     // enter this preview. A later checkpoint or deletion replaces the old one.
     private(set) var previewEntries = [Entry]()
     private(set) var previewCleared = false
+    private(set) var initialCharacters: Int?
     func clearPreview() {
         previewEntries.removeAll()
         previewCleared = true
@@ -170,7 +177,7 @@ final class ProbeRead {
         let fd = open(temporary.path,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
         stream = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
-        let build = Int(Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "17")
+        let build = Int(Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "23")
         add(ProbeRow(event:.start,source:source,build:build,testKind:kind),at:start)
         // Replacing a test never follows a link at the destination.
         guard !failed, rename(temporary.path,file.path) == 0 else {
@@ -212,7 +219,7 @@ final class ProbeRead {
     func field(_ snap: Snapshot, recent: Bool, changed: Bool, outcome: ProbeRow.Outcome,
                interruption: EditSummary.Interruption?, resumed: Bool, continued: Bool,
                sameComposer: Bool, anchored: Bool, subscriptions: Int?, retryChange: ComposerRetry.Change?,
-               input: ProbeRow?, now: Date) {
+               largeEdit: Int?, draftReturn: ProbeRow.DraftReturn?, input: ProbeRow?, now: Date) {
         let effects = fieldEffects ?? []
         fieldEffects = nil
         defer { for event in effects { add(event,at:now) } }
@@ -223,6 +230,7 @@ final class ProbeRead {
         var r = input ?? ProbeRow(event:.field)
         r.event = .field
         r.newField = changed
+        r.draftReturn = draftReturn
         if changed {
             r.continued = continued
             r.sameComposer = sameComposer
@@ -234,7 +242,12 @@ final class ProbeRead {
         r.recent = recent
         r.retryResumed = resumed
         r.retryChange = retryChange
+        r.largeEdit = kind == .free && outcome == .accepted ? largeEdit : nil
         r.length = snap.value.utf16.count
+        if kind == .free, source != .docs, initialCharacters == nil, changed, outcome == .baseline {
+            initialCharacters = snap.emptyMarker == nil ? snap.value.count : 0
+            r.initialCharacters = initialCharacters
+        }
         r.fixture = kind == .sentence ? FixtureValue(snap.value) : nil
         if r.fixture != nil {
             r.caret = snap.selection.location
@@ -244,13 +257,13 @@ final class ProbeRead {
     }
 
     func page(_ page: Page, at time: Date, activity: Double, scroll: Double,
-              draft: DocumentDraft, retriedAfter: OCRIssue? = nil) {
+              draft: DocumentDraft, retriedAfter: OCRIssue? = nil, filteredCaret: Bool = false) {
         let matched = kind == .sentence && page.string.replacingOccurrences(of:"\n",with:" ").contains(FixtureValue.phrase)
         let prefix = kind == .free ? nil : (matched ? FixtureValue.phrase.count :
             page.lines.compactMap { FixtureValue($0.text)?.prefix }.max())
         add(ProbeRow(event:.ocr,ageMS:ProbeRow.milliseconds(activity),docActivity:draft.signal,docDecision:draft.decision,
                      docLine:draft.lineEvidence,draftLength:draft.preview?.text.utf16.count,
-                     retriedAfter:retriedAfter,exact:matched,lines:page.lines.count,
+                     retriedAfter:retriedAfter,filteredCaret:filteredCaret ? true : nil,exact:matched,lines:page.lines.count,
                      scrollMS:ProbeRow.milliseconds(scroll),recognizedPrefix:prefix),at:time)
     }
 
@@ -274,7 +287,8 @@ final class ProbeRead {
                 else { previewEntries.append(e) }
             }
             add(ProbeRow(event:.output,length:text.utf16.count,outcome:.saved,
-                         interruption:e.edit?.interruption,end:e.edit?.end,outputID:n))
+                         interruption:e.edit?.interruption,end:e.edit?.end,outputID:n,
+                         tier:WritingRecord(observations:[e]).quality.tier))
             return
         }
         let exact = e.fragments == [FixtureValue.phrase]
@@ -418,6 +432,8 @@ struct DiagnosticReport {
     }
     var docsMetrics: [String] {
         var lines = ["OCR frames \(count(.ocr))  ·  Image failures \(count(.imageFailed))  ·  OCR failures \(count(.ocrFailed))"]
+        let filtered = rows.filter { $0.filteredCaret == true }.count
+        if filtered > 0 { lines.append("Frames with a likely cursor removed  ·  \(filtered)") }
         let retries = rows.filter { $0.retriedAfter != nil }
         if !retries.isEmpty {
             lines.append("OCR retries \(retries.count)  ·  Recovered \(retries.filter { $0.event == .ocr }.count)")
@@ -429,6 +445,25 @@ struct DiagnosticReport {
         }
         return lines
     }
+    // Report the net size of a confirmed tail edit, even if undone later.
+    // Nothing here establishes whether its source was the clipboard.
+    static func largeEdit(from before: String, to after: String) -> Int? {
+        guard abs(after.utf16.count - before.utf16.count) >= 32,
+              after.utf16.starts(with:before.utf16) || before.utf16.starts(with:after.utf16) else { return nil }
+        let delta = after.count - before.count
+        return abs(delta) >= 32 ? delta : nil
+    }
+    var largeEdits: String? {
+        let changes = rows.compactMap(\.largeEdit)
+        guard !changes.isEmpty else { return nil }
+        let sizes = changes.suffix(5).map { $0 > 0 ? "+\($0)" : String($0) }.joined(separator:"   ")
+        let label = changes.count > 5 ? "Last 5 large edits" : "Large edits captured"
+        return "\(label)  ·  \(sizes) characters"
+    }
+    static func baselineNote(_ count: Int) -> String {
+        if count == 0 { return "The first read found an empty draft." }
+        return "The first read found \(count) existing \(count == 1 ? "character" : "characters"). Only later edits are shown."
+    }
     var summary: String {
         let n = FixtureValue.phrase.count
         let records = outputs
@@ -436,6 +471,14 @@ struct DiagnosticReport {
         if source == .docs {
             lines += docsMetrics
         } else {
+            if kind == .free, let initial = fields.first?.initialCharacters {
+                lines.append(Self.baselineNote(initial))
+            }
+            if kind == .free, !records.isEmpty, records.allSatisfy({ $0.tier != nil }) {
+                let candidates = records.filter { $0.tier == .draftCandidate }.count
+                lines.append("Draft candidates \(candidates)  ·  Review \(records.count - candidates)")
+            }
+            if let largeEdits { lines.append(largeEdits) }
             let raw = rows.compactMap(\.directPrefix).max() ?? 0
             let prefix = kind == .free ? "" : "Raw AX value \(raw)/\(n)  ·  "
             lines.append(prefix + "Readable samples \(fields.count)  ·  Unavailable \(count(.unreadable))")
@@ -465,6 +508,9 @@ struct DiagnosticReport {
             let continued = reads.filter { $0.continued == true }.count
             let matches = kind == .free ? "" : " · Unmatched or blocked values \(unmatched)"
             lines.append("Field starts \(transitions) · Continued drafts \(continued)" + matches)
+            if kind == .free, let first = reads.first?.length, let last = reads.last?.length {
+                lines.append("Field lengths in UTF-16 units · first \(first) · last \(last)")
+            }
             if let peak = reads.compactMap(\.subscriptions).max() {
                 lines.append("AX change notifications registered \(peak)/2 at most")
             }
@@ -479,6 +525,7 @@ struct DiagnosticReport {
             ("Unavailable",rows.compactMap { $0.failure?.rawValue }),
             ("Decisions",reads.compactMap { $0.outcome?.rawValue }),
             ("Retry types",reads.compactMap { $0.retryChange?.rawValue }),
+            ("Draft returns",reads.compactMap { $0.draftReturn?.rawValue }),
             ("Docs activity",rows.compactMap { $0.docActivity?.rawValue }),
             ("Docs decisions",rows.compactMap { $0.docDecision?.rawValue }),
             ("Docs line tracking",rows.compactMap { $0.docLine?.rawValue }),
@@ -499,6 +546,7 @@ struct DiagnosticReport {
         for row in timeline.suffix(40) {
             var parts = [String(row.us/1000),row.outcome?.rawValue ?? row.event.rawValue]
             if let change = row.retryChange { parts.append(change.rawValue) }
+            if let delta = row.largeEdit { parts.append("large edit " + String(delta)) }
             if let first = row.retriedAfter {
                 parts.append("retry after " + first.label)
                 if row.event == .ocr { parts.append("recovered") }
@@ -508,6 +556,7 @@ struct DiagnosticReport {
             if let activity = row.docActivity { parts.append(activity.rawValue) }
             if let line = row.docLine { parts.append("line " + line.rawValue) }
             if let length = row.draftLength { parts.append("draft length " + String(length)) }
+            if let result = row.draftReturn { parts.append("draft return " + result.rawValue) }
             if row.continued == true { parts.append("continued draft") }
             if let p = row.recognizedPrefix { parts.append("OCR match \(p)") }
             if let ms = row.scrollMS, ms < 2800 { parts.append("scroll \(ms) ms") }
@@ -589,6 +638,9 @@ extension DiagnosticReport {
         guard kind == .sentence, let source, source != .docs else { return nil }
         let sample = sequence
         guard !sample.isEmpty else { return nil }
+        // Incomplete timing series support only the original Boolean
+        // activity check. Never invent a timestamp for a missing read.
+        let hasTiming = sample.allSatisfy { $0.event != .field || $0.ageMS != nil }
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("write-test-" + UUID().uuidString)
         try Vault.makePrivate(dir)
         defer { try? FileManager.default.removeItem(at:dir) }
@@ -617,7 +669,8 @@ extension DiagnosticReport {
             }
             guard let value = row.fixture?.value, let pos = row.caret, let length = row.selection,
                   let recent = row.recent else { throw CocoaError(.fileReadCorruptFile) }
-            let snap = Snapshot(value:value,selection:NSRange(location:pos,length:length))
+            var snap = Snapshot(value:value,selection:NSRange(location:pos,length:length))
+            if hasTiming, let age = row.ageMS { snap.activityAge = Double(age) / 1000 }
             guard snap.valid, row.length == value.utf16.count else { throw CocoaError(.fileReadCorruptFile) }
             if row.newField == true { key = editor(inputs,row.anchored == true) }
             model.observe(.field(key,source.rawValue,snap,recent),now:now)
