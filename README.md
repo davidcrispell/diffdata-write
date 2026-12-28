@@ -1,6 +1,12 @@
 This is the repo for the (macOS) diffdata collection tool.
 
-Use `./start` from the repo root to install and open DiffData Write.
+To install DiffData Write and open **Test capture**, run this in Terminal.
+
+```sh
+~/Documents/ChatGPT/diffdata/DiffData-Write/start --diagnose
+```
+
+If you cloned the repo elsewhere, run `./start --diagnose` from the repo root. Omit `--diagnose` for regular setup.
 
 ## Requirements
 
