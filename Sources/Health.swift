@@ -124,8 +124,8 @@ struct SourceChecks {
             let file = root?.appendingPathComponent(tool.folder + ".jsonl") ?? tool.path
             let status = history(file)
             result[.tool(tool)] = status
-            if tool == .codex && p.chats && status == "Waiting for history" {
-                let path = file.deletingLastPathComponent().appendingPathComponent("sessions")
+            if (p.collectReplies || (tool == .codex && p.chats)) && status == "Waiting for history" {
+                let path = file.deletingLastPathComponent().appendingPathComponent(tool == .codex ? "sessions" : "projects")
                 var info = stat()
                 if lstat(path.path,&info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR &&
                    info.st_uid == getuid() && FileManager.default.isReadableFile(atPath:path.path) {

@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 repair=false
+codex_hooks=false
 for flag in "$@"; do
     case "$flag" in
         --diagnose|--report|--replay)
@@ -18,11 +19,19 @@ case "${1:-}" in
         echo 'A reinstall refreshes missing permissions for selected sources once. You approve access in macOS.'
         echo 'Use --docs-and-codex to stage Google Docs OCR and desktop chats without losing other sources.'
         echo 'Use --repair-permissions to clear only this app’s Accessibility and Screen Recording decisions and request approval again. May be followed by --docs-and-codex.'
+        echo 'Use --codex-hooks to install reviewed local Codex response hooks (trust them via /hooks).';
+        echo 'Use --remove-codex-hooks to unregister only DiffData’s hooks.'
         echo 'Use --prompts-only for a new CLI-only project without permission requests.'
         echo 'Use --diagnose for a three-minute local capture test, separate from your project.'
         echo 'Use --report or --replay to inspect the latest test without installing or starting capture.'
         echo 'Use --check to test recognition on generated text without installing or recording.'
         exit 0 ;;
+    --codex-hooks)
+        codex_hooks=true
+        shift ;;
+    --remove-codex-hooks)
+        if [[ $# -ne 1 ]]; then exit 2; fi
+        exec "$HOME/Applications/DiffData Write.app/Contents/MacOS/DiffDataWrite" --remove-codex-hooks ;;
     --repair-permissions)
         shift
         if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --docs-and-codex ) ]]; then
@@ -114,6 +123,9 @@ if $install_app; then
         mv "$stage/previous.app" "$HOME/.Trash/DiffData Write previous $(basename "$stage").app"
     fi
     rmdir "$stage"
+fi
+if $codex_hooks; then
+    "$app/Contents/MacOS/DiffDataWrite" --install-codex-hooks
 fi
 if [[ "${1:-}" == --install-only ]]; then exit 0; fi
 # Remove the temporary bundle before asking macOS to resolve an application.

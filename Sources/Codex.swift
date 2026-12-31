@@ -12,12 +12,15 @@ enum CodexChannel {
               header["parent_thread_id"] is String == false,
               header["agent_role"] is String == false else { return .ignored }
         let who = (header["originator"] as? String ?? "").lowercased()
+        // Both clients can produce non-interactive rollouts. Older direct
+        // sessions omit thread_source.
+        if let kind = header["thread_source"], !(kind is NSNull), (kind as? String) != "user" { return .ignored }
         if source == "cli" || (source == "vscode" && ["codex-tui","codex_cli_rs"].contains(who)) { return .terminal }
         if ["vscode", "desktop", "codex_desktop", "appserver", "app_server"].contains(source) { return .desktop }
         return .ignored
     }
 
-    static func identify(_ fd: Int32) -> CodexChannel {
+    static func identify(_ fd: Int32, thread: inout UUID?) -> CodexChannel {
         // Consult just the metadata line when this file first grows.
         var header = Data()
         while header.count < 262144 {
@@ -28,6 +31,10 @@ enum CodexChannel {
             let bytes = chunk.prefix(read)
             if let i = bytes.firstIndex(of:10) {
                 header.append(bytes[..<i])
+                if let row = try? JSONSerialization.jsonObject(with:header) as? [String:Any],
+                   let meta = row["payload"] as? [String:Any], let key = meta["id"] as? String {
+                    thread = UUID(uuidString:key)
+                }
                 return classify(header)
             }
             header.append(bytes)
@@ -41,11 +48,11 @@ enum CodexChannel {
               let payload = event["payload"] as? [String:Any],
               payload["type"] as? String == "user_message",
               let text = payload["message"] as? String,
-              let rawDate = event["timestamp"] as? String else { return nil }
-        let fmt = ISO8601DateFormatter()
-        fmt.formatOptions = [.withInternetDateTime,.withFractionalSeconds]
-        guard let time = fmt.date(from:rawDate) ?? ISO8601DateFormatter().date(from:rawDate),
-              time >= since, time <= now.addingTimeInterval(2) else { return nil }
+              let time = AgentTurn.date(event,since:since,now:now) else { return nil }
+        return prompt(text,at:time)
+    }
+    func prompt(_ text: String, at time: Date) -> Entry? {
+        guard self != .ignored else { return nil }
         let trimmed = text.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
         let reserved = ["<environment_context>", "<permissions instructions>", "<turn_aborted>", "<subagent_notification>", "<system", "<developer", "<instructions>", "# agents.md instructions", "<user_instructions>", "<collaboration_mode>", "<automations", "<app-context>"]
         guard !reserved.contains(where:trimmed.hasPrefix), !trimmed.hasPrefix("/") else { return nil }
@@ -55,13 +62,95 @@ enum CodexChannel {
     }
 }
 
-struct CodexSessions {
+// Desktop and newer CLI rollouts report typed items. Only a completed
+// UserMessage is a submission. A response_item with role=user can contain
+// injected context, and the same assistant text may occur in three formats.
+// Scope this state to one file and one unbroken recording interval.
+struct CodexItemTurn {
+    typealias Object = [String:Any]
+    enum Delivery { case unknown, legacy, items, blocked }
+    private(set) var delivery = Delivery.unknown
+    private var turnID: String?
+    private var users = Set<String>()
+    private var prompt: StreamMessage?
+    private var finalText: String?
+
+    mutating func start(_ payload: Object, channel: CodexChannel, eligible: Bool) {
+        self = Self()
+        guard eligible else { delivery = .blocked; return }
+        if let attribution = payload["turn_attribution"] as? Object,
+           let trigger = attribution["turn_trigger"] as? String,
+           !["composer","edit_user_message"].contains(trigger),
+           !(channel == .terminal && trigger == "user") {
+            delivery = .blocked
+            return
+        }
+        turnID = payload["turn_id"] as? String
+    }
+
+    mutating func interrupt() { self = Self(); delivery = .blocked }
+    mutating func selectLegacy() { if delivery == .unknown { delivery = .legacy } }
+
+    mutating func item(_ payload: Object, channel: CodexChannel, thread: UUID?, date: Date?) -> StreamMessage? {
+        guard delivery != .blocked, delivery != .legacy,
+              let item = payload["item"] as? Object,
+              let kind = item["type"] as? String,
+              kind == "UserMessage" || kind == "AgentMessage" else { return nil }
+        guard let turnID, !turnID.isEmpty, turnID == payload["turn_id"] as? String,
+              let thread, let raw = payload["thread_id"] as? String, UUID(uuidString:raw) == thread,
+              let date else { interrupt(); return nil }
+        if kind == "UserMessage" {
+            delivery = .items
+            guard let id = item["id"] as? String, !id.isEmpty else { interrupt(); return nil }
+            guard users.insert(id).inserted else { return nil }
+            // A steering message replaces the pending parent even if it is
+            // sensitive or contains no text. Never fall back to an older one.
+            prompt = nil
+            finalText = nil
+            guard let parts = item["content"] as? [Object] else { return nil }
+            let texts = parts.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
+            let text = texts.joined(separator:"\n")
+            guard channel != .terminal || Tool.allowedPrompt(text),
+                  let entry = channel.prompt(text,at:date) else { return nil }
+            let message = StreamMessage(entry:entry,thread:thread,link:TurnLink())
+            prompt = message
+            return message
+        }
+        guard let prompt, date >= prompt.entry.updatedAt else { return nil }
+        finalText = nil
+        guard item["phase"] as? String == "final_answer",
+              let parts = item["content"] as? [Object], !parts.isEmpty,
+              parts.allSatisfy({ $0["type"] as? String == "Text" && $0["text"] is String }) else { return nil }
+        let body = parts.compactMap { $0["text"] as? String }.joined()
+        if body.utf8.count <= Guard.maxText && !Guard.suspect(body) { finalText = body }
+        return nil
+    }
+
+    mutating func complete(_ payload: Object, date: Date?) -> StreamMessage? {
+        defer { interrupt() }
+        // Several "final" messages can precede the end of a steered turn.
+        // Wait for completion and require agreement with the last one.
+        guard delivery == .items, let turnID, payload["turn_id"] as? String == turnID,
+              let prompt, let date, date >= prompt.entry.updatedAt, let finalText,
+              payload["last_agent_message"] == nil || payload["last_agent_message"] as? String == finalText else { return nil }
+        let answer = Entry(id:UUID(),source:prompt.entry.source,method:.response,startedAt:date,updatedAt:date,
+                           fragments:[finalText],replyTo:prompt.entry.id)
+        return answer.valid ? StreamMessage(entry:answer,link:prompt.link) : nil
+    }
+}
+
+struct SessionFiles {
+    private let tool: Tool
+    private let policy: Policy
     private let root: URL
     private let since: Date
     private var files = [URL: HistoryTail]()
     private var lastScan = Date.distantPast
+    private(set) var confirmedCLI: Tool?
 
-    init(root: URL, now: Date) {
+    init(_ tool: Tool, root: URL, policy: Policy, now: Date) {
+        self.tool = tool
+        self.policy = policy
         self.root = root
         self.since = now
         scan(initial:true)
@@ -72,18 +161,24 @@ struct CodexSessions {
               let listing = FileManager.default.enumerator(at:root,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey],
                                                            options:[.skipsHiddenFiles,.skipsPackageDescendants]) else { return }
         for case let url as URL in listing {
-            guard url.lastPathComponent.hasPrefix("rollout-"), url.pathExtension == "jsonl",
-                  files[url] == nil, let attr = try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
+            if tool == .claude {
+                // Only top-level project transcripts. Never descend into
+                // tool-results, subagents or session attachment folders.
+                if listing.level >= 2 { listing.skipDescendants() }
+                guard listing.level == 2, UUID(uuidString:url.deletingPathExtension().lastPathComponent) != nil else { continue }
+            } else if !url.lastPathComponent.hasPrefix("rollout-") { continue }
+            guard url.pathExtension == "jsonl", files[url] == nil,
+                  let attr = try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
                   attr.isRegularFile == true, attr.isSymbolicLink != true else { continue }
-            files[url] = HistoryTail(.codex,at:url,now:since,session:true,newFile:!initial)
+            files[url] = HistoryTail(tool,at:url,now:since,session:true,newFile:!initial)
         }
     }
-    mutating func poll(allowTerminal: Bool, now: Date = Date(), drain: Bool = false) -> [Entry] {
+    mutating func poll(allowTerminal: Bool, now: Date = Date(), drain: Bool = false) -> [StreamMessage] {
         if drain || now.timeIntervalSince(lastScan) >= 2.0 {
             lastScan = now
             scan(initial:false)
         }
-        var entries = [Entry]()
+        var entries = [StreamMessage]()
         for url in Array(files.keys) {
             var s = stat()
             guard lstat(url.path,&s) == 0, (s.st_mode & S_IFMT) == S_IFREG else {
@@ -91,34 +186,39 @@ struct CodexSessions {
                 continue
             }
             guard files[url]?.mayHaveChanged(s) == true else { continue }
-            let additions = files[url]!.poll(now:now,drain:drain)
-            entries += additions.filter { $0.source != Tool.codex.rawValue || allowTerminal }
+            let additions = files[url]!.messages(policy:policy,now:now,drain:drain)
+            entries += additions.filter { policy.collectReplies || $0.entry.source != Tool.codex.rawValue || allowTerminal }
         }
-        return entries.sorted { $0.updatedAt < $1.updatedAt }
+        if entries.contains(where:{ $0.entry.source == tool.rawValue && !$0.requiresHistory && !$0.entry.method.isReply }) {
+            confirmedCLI = tool
+        }
+        return entries.sorted { $0.entry.updatedAt < $1.entry.updatedAt }
     }
 }
 
 // One field observation can precede or follow the submission in a local session.
 // Match each pair once. Two identical user submissions still remain two records.
 struct PromptPairs {
-    private struct Seen { let id: UUID; let text: String; let method: Entry.Method; let at: Date }
+    private struct Seen { let id: UUID; let source: String; let text: String; let method: Entry.Method; let at: Date }
     private var recent = [Seen]()
     private var paired = Set<UUID>()
     mutating func clear() { recent.removeAll(); paired.removeAll() }
     enum Action { case store, skip, confirm(UUID) }
     mutating func match(_ entry: Entry, now: Date = Date()) -> Action {
-        guard entry.source == Policy.chatName, entry.method == .field || entry.method == .codex,
-              entry.fragments.count == 1, entry.method == .codex || entry.edit?.basis.wholeComposer == true else { return .store }
+        let submitted = (entry.source == Policy.chatName && entry.method == .codex) ||
+            (entry.source == "Claude" && entry.method == .claude)
+        guard entry.source == Policy.chatName || entry.source == "Claude",
+              entry.fragments.count == 1, submitted || (entry.method == .field && entry.edit?.fullPrompt == true) else { return .store }
         if paired.contains(entry.id) { return .skip }
         recent.removeAll { $0.id == entry.id || now.timeIntervalSince($0.at) > 30 }
         let text = entry.text.trimmingCharacters(in:.whitespacesAndNewlines)
-        if let i = recent.firstIndex(where: { $0.method != entry.method && $0.text == text }) {
+        if let i = recent.firstIndex(where: { $0.source == entry.source && $0.method != entry.method && $0.text == text }) {
             let other = recent.remove(at:i)
             paired.insert(entry.id)
             paired.insert(other.id)
-            return entry.method == .codex ? .confirm(other.id) : .skip
+            return submitted ? .confirm(other.id) : .skip
         }
-        recent.append(Seen(id:entry.id,text:text,method:entry.method,at:now))
+        recent.append(Seen(id:entry.id,source:entry.source,text:text,method:entry.method,at:now))
         return .store
     }
 }

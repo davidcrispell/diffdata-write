@@ -15,6 +15,9 @@ struct Project: Codable, Equatable {
     var openAtLogin = false
     var includeEstimates = false
     var excluded: Set<UUID> = []
+    // Project-scoped fingerprints only. A later scan must not recreate text
+    // the participant deliberately removed.
+    var removedChatMessages: Set<String>?
     var completed: Date?
 
     init(policy: Policy, legacy: Bool = false) {

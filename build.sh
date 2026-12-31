@@ -16,8 +16,15 @@ cp Info.plist "$out/Contents/Info.plist"
 swiftc -swift-version 5 -target "$(uname -m)-apple-macos14.0" -module-cache-path "$SWIFT_MODULECACHE_PATH" -O -whole-module-optimization -parse-as-library Sources/*.swift -o "$out/Contents/MacOS/DiffDataWrite"
 # Release builders can supply a stable Apple signing identity. Never select a key automatically.
 identity="${DIFFDATA_SIGNING_IDENTITY:--}"
+if [[ -d build/audio-engine ]]; then
+    ./setup-audio --check
+    mkdir -p "$out/Contents/Helpers"
+    cp build/audio-engine/whisper-cli "$out/Contents/Helpers/"
+    cp build/audio-engine/{ggml-base.en.bin,Whisper-LICENSE.txt} "$out/Contents/Resources/"
+    /usr/bin/codesign --force --sign "$identity" --identifier org.diffdata.write.whisper --timestamp=none "$out/Contents/Helpers/whisper-cli"
+fi
 /usr/bin/codesign --force --sign "$identity" --identifier org.diffdata.write --timestamp=none "$out"
-/usr/bin/codesign --verify --strict "$out"
+/usr/bin/codesign --verify --deep --strict "$out"
 (cd "$stage" && /usr/bin/zip -Xqr DiffDataWrite.zip "$product" -x '*/.DS_Store')
 mv "$stage/DiffDataWrite.zip" "$PWD/build/DiffDataWrite.zip"
 echo "Built $PWD/build/DiffDataWrite.zip"

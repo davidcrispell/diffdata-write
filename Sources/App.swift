@@ -9,6 +9,22 @@ struct WriteApp: App {
     @Environment(\.openWindow) private var openWindow
     init() {
         umask(0o077)
+        if CommandLine.arguments.dropFirst().first == "--codex-reply-hook" {
+            CodexHookInbox.run()
+            exit(0)
+        }
+        if let flag = CommandLine.arguments.dropFirst().first, ["--install-codex-hooks","--remove-codex-hooks"].contains(flag) {
+            let root = Tool.codex.path.deletingLastPathComponent()
+            do {
+                try CodexHookInbox.install(executable:Bundle.main.executablePath ?? CommandLine.arguments[0],
+                                           config:root.appendingPathComponent("hooks.json"),remove:flag == "--remove-codex-hooks")
+                print(flag == "--install-codex-hooks" ? "Codex hooks registered. Review and trust DiffData’s commands in /hooks." : "DiffData Codex hooks removed.")
+                exit(0)
+            } catch {
+                print("Unable to update Codex hooks; existing configuration was not replaced.")
+                exit(1)
+            }
+        }
         if let command = CommandLine.arguments.dropFirst().first, ["--report","--replay"].contains(command) {
             guard CommandLine.arguments.count == 2 else { exit(2) }
             let reports = CaptureTest.reports(base:Vault.base)
@@ -88,10 +104,17 @@ struct WriteApp: App {
         }
         MenuBarExtra {
             Text("DiffData Write · " + (recorder.interrupted ? "Suspended" : recorder.modeLabel))
+            Text(InstalledBuild.label)
             if recorder.diagnosticMode && recorder.live { Button("Stop test") { recorder.stop(); show() } }
             if recorder.activeProject {
                 Text("\(recorder.reviewRecords.count) saved on this Mac")
                 if recorder.live && recorder.partial { Text(recorder.status) }
+                if let audio = recorder.audio {
+                    Text(recorder.audioStatus ?? audio.mode.rawValue)
+                    Button("Finish transcription") { audio.finish() }.disabled(audio.finishing)
+                } else if recorder.canTranscribe {
+                    Button("Transcribe audio…") { show(); recorder.showingAudioSetup = true }
+                }
                 Divider()
                 Button("Export project…") { export() }.disabled(!recorder.canExport || recorder.configuring)
                 if !recorder.configuring {
@@ -106,7 +129,11 @@ struct WriteApp: App {
             Divider()
             Button(recorder.live ? (recorder.diagnosticMode ? "Stop test and quit" : "Pause and Quit") : "Quit DiffData Write") { quit() }
         } label: {
-            Label("DiffData · " + recorder.modeLabel, systemImage: recorder.live ? "record.circle.fill" : recorder.mode == .paused ? "pause.circle" : "pencil.circle")
+            if let audio = recorder.audio {
+                Label("DiffData · " + audio.mode.rawValue, systemImage:"waveform.circle.fill").labelStyle(.titleAndIcon)
+            } else {
+                Label("DiffData · " + recorder.modeLabel, systemImage: recorder.live ? "record.circle.fill" : recorder.mode == .paused ? "pause.circle" : "pencil.circle")
+            }
         }
     }
     private func navigate() {

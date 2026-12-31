@@ -18,19 +18,96 @@ enum Guard {
     }
 }
 
+// A public assistant update can grow across many AX reads and disappear
+// completely when the next one starts. Track the richest version in order.
+// This state is in memory until the reply passes the normal completion checks.
+struct AssistantTimeline {
+    private(set) var messages = [String]()
+    private var keys = [String]()
+    private var bytes = 0
+    static let limit = 2 * 1024 * 1024
+    static func allowed(_ text: String) -> Bool {
+        !text.isEmpty && text.utf8.count <= Guard.maxText && !Guard.suspect(text)
+    }
+    static func key(_ text: String) -> String {
+        text.split(whereSeparator:\.isWhitespace).joined(separator:" ")
+    }
+    mutating func observe(_ snapshot: [String]) {
+        var cursor = 0
+        let incoming = snapshot.filter(Self.allowed)
+        let words = incoming.map(Self.key)
+        for (index,value) in incoming.enumerated() {
+            let normalized = words[index]
+            guard !normalized.isEmpty else { continue }
+            if let i = keys[cursor...].firstIndex(of:normalized) { cursor = i + 1; continue }
+            // The pane can remount an older update ahead of one we saw
+            // live. Use the next shared message as its position in the turn.
+            let remaining = keys[cursor...]
+            if !remaining.isEmpty, index + 1 < words.count,
+               let next = words[(index+1)...].lazy.compactMap({ remaining.firstIndex(of:$0) }).first {
+                if bytes + value.utf8.count <= Self.limit {
+                    messages.insert(value,at:next)
+                    keys.insert(normalized,at:next)
+                    bytes += value.utf8.count
+                    cursor = next+1
+                }
+                continue
+            }
+            // Only the unfinished tail can be a prefix of a later snapshot.
+            if cursor < keys.count, let old = keys.last,
+               old.hasPrefix(normalized) || normalized.hasPrefix(old) {
+                let last = keys.count - 1
+                let size = bytes - messages[last].utf8.count + value.utf8.count
+                if normalized.count > old.count && size <= Self.limit {
+                    messages[last] = value
+                    keys[last] = normalized
+                    bytes = size
+                }
+            } else if bytes + value.utf8.count <= Self.limit {
+                messages.append(value)
+                keys.append(normalized)
+                bytes += value.utf8.count
+            }
+            cursor = keys.count
+        }
+    }
+    func updates(before final: String) -> [String]? {
+        let answer = Self.key(final)
+        var result = messages
+        if let last = keys.last, answer.hasPrefix(last) || last.hasPrefix(answer) { result.removeLast() }
+        return result.isEmpty ? nil : result
+    }
+    static func valid(_ list: [String]) -> Bool {
+        !list.isEmpty && list.reduce(0,{ $0 + $1.utf8.count }) <= limit && list.allSatisfy(allowed)
+    }
+}
+
 struct Entry: Identifiable, Codable, Equatable {
     enum Method: String, Codable {
         case field = "focused_field_change"
         case prompt = "prompt_history"
         case docs = "docs_visual_change"
         case codex = "codex_user_prompt"
+        case claude = "claude_code_user_prompt"
+        case response = "agent_session_reply"
+        case visibleResponse = "visible_agent_reply"
+        case earlierPrompt = "chatgpt_history_prompt"
+        case earlierReply = "chatgpt_history_reply"
+        case speech = "local_speech_recognition"
+
+        var isReply: Bool { self == .response || self == .visibleResponse || self == .earlierReply }
+        var isEarlier: Bool { self == .earlierPrompt || self == .earlierReply }
 
         var label: String {
             switch self {
             case .field: return "Field edit"
             case .prompt: return "Submitted prompt"
             case .docs: return "Visual estimate"
-            case .codex: return "Submitted chat"
+            case .codex, .claude: return "Submitted chat"
+            case .response, .visibleResponse: return "Agent reply"
+            case .earlierPrompt: return "Earlier prompt"
+            case .earlierReply: return "Earlier reply"
+            case .speech: return "Transcript"
             }
         }
     }
@@ -43,8 +120,48 @@ struct Entry: Identifiable, Codable, Equatable {
     // Disjoint insertions remain separate. Never fill a gap with existing text.
     let fragments: [String]
     var edit: EditSummary? = nil
+    // Only a local Entry ID. No provider session or message IDs enter the vault.
+    var replyTo: UUID? = nil
+    var userAttached: Bool? = nil
+    var audio: AudioOrigin? = nil
+    var history: ChatHistoryOrigin? = nil
+    var conversationId: UUID? = nil
+    var progressMessages: [String]? = nil
+    // Additional context found after a live reply was saved must be
+    // reviewable without changing the selection of that original reply.
+    struct RecoveredUpdates: Codable, Equatable {
+        let id: UUID
+        let via: ChatHistoryOrigin.Via
+        let messages: [String]
+    }
+    var recoveredUpdates: RecoveredUpdates? = nil
+    var allUpdates: [String]? { recoveredUpdates?.messages ?? progressMessages }
     var text: String { fragments.joined(separator: "\n") }
+    var canHaveReply: Bool {
+        switch method {
+        case .prompt, .codex, .claude, .earlierPrompt: return true
+        case .field:
+            return (source == "Claude" || source == Policy.chatName) && edit?.fullPrompt == true &&
+                edit?.end == .cleared && edit?.interruption == nil && fragments.count == 1
+        default: return false
+        }
+    }
     var valid: Bool {
+        if progressMessages != nil || recoveredUpdates != nil {
+            guard source == Policy.chatName, method.isReply,
+                  progressMessages.map(AssistantTimeline.valid) ?? true,
+                  recoveredUpdates.map({ $0.id != id && AssistantTimeline.valid($0.messages) }) ?? true else { return false }
+        }
+        if let history {
+            guard source == Policy.chatName, conversationId != nil, history.before != id,
+                  history.offset < 0 || (history.offset == 1 && replyTo == history.before) || history.offset > 1,
+                  fragments.count == 1, edit == nil, userAttached == nil else { return false }
+        }
+        return method.isEarlier == (history != nil) &&
+        (method == .speech) == (audio != nil) &&
+        (audio == nil || (edit == nil && userAttached == nil && fragments.count == 1 &&
+            audio?.label == source && updatedAt >= startedAt)) &&
+        method.isReply == (replyTo != nil) && replyTo != id &&
         !fragments.isEmpty && fragments.count <= 512 && text.utf8.count <= Guard.maxText &&
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !Guard.suspect(text)
     }
@@ -146,6 +263,7 @@ struct Snapshot {
     // Nil means we cannot distinguish a delayed signal from another poll.
     static let recentActivityWindow: TimeInterval = 0.85
     var activityAge: TimeInterval? = nil
+    var inferredCaret = false
     var valid: Bool {
         let length = value.utf16.count
         return length <= 250_000 && selection.location >= 0 && selection.location <= length &&
@@ -162,11 +280,12 @@ struct Snapshot {
     }
     func removingMarker(_ marker: String?) -> Snapshot {
         guard valid, let marker else { return self }
-        if emptyMarker != nil { return Snapshot(value:"",selection:NSRange(location:0,length:0)) }
+        if emptyMarker != nil { return Snapshot(value:"",selection:NSRange(location:0,length:0),inferredCaret:inferredCaret) }
         guard !marker.isEmpty, value.hasSuffix(marker) else { return self }
         let text = String(value.dropLast(marker.count))
         let start = min(selection.location,text.utf16.count)
-        return Snapshot(value:text,selection:NSRange(location:start,length:min(NSMaxRange(selection),text.utf16.count)-start))
+        return Snapshot(value:text,selection:NSRange(location:start,length:min(NSMaxRange(selection),text.utf16.count)-start),
+                        inferredCaret:inferredCaret)
     }
 }
 
@@ -179,15 +298,52 @@ struct FieldDraft {
     private(set) var blocked = false
     let source: String
     private var marker: String?
+    private let firstLetter: Character?
     private(set) var basis: EditSummary.Basis
     private(set) var revisions = 0
     private(set) var lastEditAtClear = false
     init(_ initial: Snapshot, source: String) {
-        let padding = (source == Policy.chatName || source == "Slack") ? initial.emptyMarker : nil
+        let padding = Policy.isChat(source) ? initial.emptyMarker : nil
         marker = padding
         basis = padding == nil ? .insertion : .draft
         old = initial.removingMarker(padding)
         self.source = source
+        if source == Policy.chatName, !initial.inferredCaret, initial.valid,
+           (0...Snapshot.recentActivityWindow).contains(initial.activityAge ?? .infinity),
+           initial.selection == NSRange(location:initial.value.utf16.count,length:0),
+           initial.value.utf16.count <= 2, initial.value.count == 1,
+           let letter = initial.value.first, letter.isLetter || letter.isNumber {
+            firstLetter = letter
+        } else { firstLetter = nil }
+    }
+    // This is a hypothesis for the opted-in reply matcher only. The ordinary
+    // draft, checkpoints and export still contain strictly the inserted span.
+    func candidateForVisibleMatch(_ saved: Entry) -> Entry? {
+        guard saved.id == id, saved.source == Policy.chatName,
+              saved.method == .field, saved.edit?.basis == .insertion, saved.edit?.end == .cleared,
+              saved.edit?.interruption == nil, saved.fragments.count == 1, !blocked,
+              spans.count == 1, saved.fragments == fragments, saved.valid else { return nil }
+        // A composer can be mounted with a non-empty initial value which is
+        // fully replaced while typing. Keep the original insertion untouched
+        // until we see the same complete, new user bubble with a stable reply.
+        // Never borrow characters from unobserved text on either side.
+        let span = spans[0]
+        let prefix = old.value.utf16.prefix(span.location)
+        let suffix = old.value.utf16.dropFirst(NSMaxRange(span))
+        let padding: (UInt16) -> Bool = { [9,10,13,32,0x200b,0xfeff,0xfffc].contains($0) }
+        if prefix.allSatisfy(padding), suffix.allSatisfy(padding) {
+            var candidate = saved
+            candidate.edit?.visibleWhole = true
+            return candidate
+        }
+        guard let firstLetter, revisions >= 3, saved.text.count >= 4,
+              span.location == String(firstLetter).utf16.count, NSMaxRange(span) == old.value.utf16.count,
+              old.value.utf16.elementsEqual((String(firstLetter)+saved.text).utf16) else { return nil }
+        var edit = saved.edit
+        edit?.visibleInitial = true
+        let hypothesis = Entry(id:id,source:source,method:.field,startedAt:saved.startedAt,
+                               updatedAt:saved.updatedAt,fragments:[old.value],edit:edit)
+        return hypothesis.valid ? hypothesis : nil
     }
     enum Result { case unchanged, changed, boundary, rejected }
     func matches(_ raw: Snapshot, after prior: Snapshot? = nil) -> Bool {
@@ -206,11 +362,13 @@ struct FieldDraft {
     // A prefix check on normalized values keeps a real blank line but
     // ignores the empty paragraph marker already observed in this editor.
     func appendsToPending(_ raw: Snapshot, after previous: Snapshot) -> Bool {
-        guard source == "Slack", basis.wholeComposer,
+        guard (isChat && (basis.wholeComposer || revisedSpan(in:raw.removingMarker(marker)) != nil))
+                || Policy.isDocumentEditor(source),
               measuredChange(raw,after:previous) == .addition else { return false }
         let next = raw.removingMarker(marker)
         let prior = previous.removingMarker(marker)
-        return nearSlackEnd(next) && next.value.utf16.starts(with:prior.value.utf16)
+        return (nearComposerEnd(next) || next.selection.location == next.value.utf16.count) &&
+            next.value.utf16.starts(with:prior.value.utf16)
     }
 
     // A stalled activity reading can also coincide with a backspace. Only
@@ -242,11 +400,13 @@ struct FieldDraft {
         return unchanged >= owned.location && (1...3).contains(a.count - unchanged)
     }
 
-    // Slack can count line separators differently in the AX value and
+    private var isChat: Bool { Policy.isChat(source) }
+
+    // Rich composers can count line separators differently in the AX value and
     // caret. Only use this hint for a proven tail change in the same field.
     // An off-by-one caret is common even without a visible newline.
-    private func nearSlackEnd(_ value: Snapshot) -> Bool {
-        guard source == "Slack", value.valid, value.selection.length == 0 else { return false }
+    private func nearComposerEnd(_ value: Snapshot) -> Bool {
+        guard isChat, value.valid, value.selection.length == 0 else { return false }
         let distance = value.value.utf16.count - value.selection.location
         if distance <= 1 { return true }
         guard distance <= 32 else { return false }
@@ -258,25 +418,202 @@ struct FieldDraft {
         return false
     }
 
+    // In a prefilled chat, the last placeholder can turn into the first
+    // typed character without increasing the reported length. The observed
+    // prefix belongs to the baseline, even after the placeholder disappears.
+    private func replacesEndMarker(_ next: Snapshot) -> NSRange? {
+        let a = old.value.utf16, b = next.value.utf16
+        guard basis == .insertion, revisions == 0, spans.isEmpty,
+              nearComposerEnd(old), nearComposerEnd(next), a.count >= 5,
+              let marker = a.last, [10,13,0x200b,0xfeff].contains(marker), b.last != marker,
+              (1...12).contains(b.count - a.count + 1),
+              a.commonPrefixCount(with:b) == a.count - 1 else { return nil }
+        let range = NSRange(location:a.count-1,length:b.count-a.count+1)
+        guard let indices = Range(range,in:next.value),
+              next.value[indices].utf16.contains(where:{ ![10,13,0x200b,0xfeff].contains($0) }) else { return nil }
+        return range
+    }
+
+    private struct Edit {
+        let start, right, end: Int
+        var kind: ComposerRetry.Change {
+            start == right ? .addition : start == end ? .deletion : .correction
+        }
+    }
+
+    // Count only new text past the real caret. The rest of the document
+    // must be unchanged on both sides, even when typing above older notes.
+    func completionRemainder(_ next: Snapshot) -> Int? {
+        guard Policy.isDocumentEditor(source), old.valid, next.valid,
+              !old.inferredCaret, !next.inferredCaret, old.selection.length == 0, next.selection.length == 0,
+              !blocked else { return nil }
+        let start = old.selection.location, caret = next.selection.location
+        let a = old.value.utf16, b = next.value.utf16
+        let end = start + b.count - a.count
+        guard (1...32).contains(caret-start), (0...24).contains(end-caret),
+              b.prefix(start).elementsEqual(a.prefix(start)),
+              b.dropFirst(end).elementsEqual(a.dropFirst(start)) else { return nil }
+        return end-caret
+    }
+    func hasSuggestion(_ next: Snapshot, at now: Date) -> Bool {
+        guard Policy.isDocumentEditor(source), let last, (0...0.5).contains(now.timeIntervalSince(last)),
+              (1...3).contains(next.selection.location - old.selection.location),
+              spans.contains(where:{ NSMaxRange($0) == old.selection.location }) else { return false }
+        return (completionRemainder(next) ?? 0) > 0
+    }
+
+    // A provisional last letter can be corrected before the next input
+    // timestamp. Both readings must be literal appends to the same, already
+    // established draft. Only the newer reading can ever be committed.
+    func revisesPendingLetter(from prior: Snapshot, to next: Snapshot) -> Bool {
+        guard Policy.isDocumentEditor(source), matchesNotifiedEdit(prior), matchesNotifiedEdit(next),
+              old.selection.location == old.value.utf16.count,
+              (1...12).contains(prior.selection.location-old.selection.location),
+              (0...3).contains(next.selection.location-prior.selection.location),
+              let last = prior.value.last, last.isLetter, !next.value.isEmpty else { return false }
+        let head = prior.value.dropLast()
+        return next.value.starts(with:head) && next.value.dropFirst(head.count).first?.isLetter == true
+    }
+
+    // A space can capitalize the previous word before the coarse input
+    // clock advances. Compare just the word that was observed growing.
+    // The full candidate still has to be an edit of the original baseline.
+    func capitalizedAppend(from prior: Snapshot, to next: Snapshot) -> Bool {
+        let a = prior.value.utf16, b = next.value.utf16
+        guard Policy.isDocumentEditor(source), !prior.inferredCaret, !next.inferredCaret,
+              prior.selection == NSRange(location:a.count,length:0),
+              next.selection == NSRange(location:b.count,length:0),
+              (1...4).contains(b.count-a.count) else { return false }
+        let start = a.commonPrefixCount(with:b)
+        guard (1...32).contains(a.count-start),
+              let i = Range(NSRange(location:start,length:a.count-start),in:prior.value),
+              let j = Range(NSRange(location:start,length:a.count-start),in:next.value) else { return false }
+        let word = prior.value[i], revised = next.value[j]
+        return word.allSatisfy(\.isLetter) && word.first?.isLowercase == true &&
+            revised.first?.isUppercase == true && word.dropFirst() == revised.dropFirst() &&
+            word.lowercased() == revised.lowercased() &&
+            next.value[j.upperBound...].first?.isWhitespace == true
+    }
+
+    // In a document, the same paragraph may be edited for hours. Reconcile
+    // the last two complete values rather than stitching together samples.
+    // The new caret resolves ties in repeated text. Without one, require a
+    // unique insertion/deletion or a local correction inside our own span.
+    private func documentEdit(from prior: Snapshot, to next: Snapshot) -> Edit? {
+        guard prior.valid, next.valid, next.selection.length == 0 else { return nil }
+        let a = prior.value.utf16, b = next.value.utf16
+        let prefix = a.commonPrefixCount(with:b)
+        let delta = b.count - a.count
+        guard delta != 0 || prefix < a.count, abs(delta) <= Guard.maxText else { return nil }
+        let selection = prior.selection
+        let right = next.selection.location - delta
+        let selected = !prior.inferredCaret && selection.length > 0
+        if !next.inferredCaret, right >= 0, right <= a.count,
+           a.dropFirst(right).elementsEqual(b.dropFirst(next.selection.location)) {
+            if selected, NSMaxRange(selection) == right, selection.location <= prefix,
+               selection.location <= next.selection.location {
+                return Edit(start:selection.location,right:right,end:next.selection.location)
+            }
+            let start = min(prefix,right,next.selection.location)
+            // Typing, paste, backspace or forward delete. A jump of the
+            // caret is harmless when every pre-existing unit is accounted for.
+            if start == right || start == next.selection.location {
+                return Edit(start:start,right:right,end:next.selection.location)
+            }
+        }
+        let suffix = a.dropFirst(prefix).reversed().commonPrefixCount(with:b.dropFirst(prefix).reversed())
+        let oldEnd = a.count - suffix, newEnd = b.count - suffix
+        let result = Edit(start:prefix,right:oldEnd,end:newEnd)
+        if selected && selection.location == prefix && NSMaxRange(selection) == oldEnd { return result }
+        let intact = prefix + suffix
+        if prefix == oldEnd || prefix == newEnd {
+            // macOS can insert an apostrophe into a contraction several
+            // words back. The caret advances by one even when the user
+            // typed nothing at the end of the paragraph in this sample.
+            if Policy.isDocumentEditor(source), !prior.inferredCaret, !next.inferredCaret,
+               delta == 1, selection.length == 0, next.selection.location == selection.location+1,
+               (1...128).contains(selection.location-prefix),
+               spans.contains(where:{ $0.location < prefix && NSMaxRange($0) > prefix }),
+               let r = Range(NSRange(location:prefix,length:1),in:next.value),
+               next.value[r] == "’" || next.value[r] == "'",
+               next.value[..<r.lowerBound].last?.isLetter == true,
+               next.value[r.upperBound...].first?.isLetter == true {
+                return result
+            }
+            guard next.inferredCaret || next.selection.location == selection.location ||
+                    abs(next.selection.location-newEnd) <= 2 else { return nil }
+            guard intact > 0 || a.isEmpty || b.isEmpty else { return nil }
+            return result
+        }
+        // Smart punctuation and autocorrect can change a word before
+        // either caret sample. Never include an unrelated replacement
+        // of a previously open note or spill into untouched text.
+        guard spans.contains(where:{ $0.location <= prefix && NSMaxRange($0) >= oldEnd }) else { return nil }
+        if capitalizedAppend(from:prior,to:next) { return result }
+        // One sample may both correct an earlier word and add a few
+        // characters at the caret. Verify the intervening text literally
+        // and require both edits to be inside a single already-owned tail.
+        if Policy.isDocumentEditor(source), !prior.inferredCaret, !next.inferredCaret,
+           selection == NSRange(location:a.count,length:0), next.selection.location == b.count,
+           (8...128).contains(a.count-prefix), (1...132).contains(b.count-prefix),
+           spans.last.map({ $0.location <= prefix && NSMaxRange($0) == a.count }) == true {
+            for length in 1...min(4,b.count-prefix) {
+                let same = a.dropFirst(prefix).reversed().commonPrefixCount(
+                    with:b.dropFirst(prefix).dropLast(length).reversed())
+                if same >= 8, a.count-prefix-same <= 4, b.count-prefix-length-same <= 4 {
+                    return Edit(start:prefix,right:a.count,end:b.count)
+                }
+            }
+        }
+        guard oldEnd-prefix <= 32, newEnd-prefix <= 48,
+              intact >= min(4,min(a.count,b.count)) ||
+                (intact > 0 && oldEnd-prefix <= 2 && newEnd-prefix <= 3) else { return nil }
+        return result
+    }
+
+    // AX can report a paired value and selection change before the system's
+    // activity age advances. Require an actual caret and exact edit geometry.
+    func matchesNotifiedEdit(_ raw: Snapshot) -> Bool {
+        guard !old.inferredCaret, !raw.inferredCaret, raw.valid, raw.selection.length == 0,
+              raw.emptyMarker == nil, !blocked, Policy.tracksEdits(source) else { return false }
+        let next = raw.removingMarker(marker)
+        let right = NSMaxRange(old.selection), end = next.selection.location
+        guard old.valid, right <= old.value.utf16.count,
+              old.value.utf16.count - right == next.value.utf16.count - end else { return false }
+        let start = min(old.selection.location,end)
+        guard right != end || old.selection.length > 0 else { return false }
+        return old.value.utf16.prefix(start).elementsEqual(next.value.utf16.prefix(start)) &&
+            old.value.utf16.dropFirst(right).elementsEqual(next.value.utf16.dropFirst(end))
+    }
+
     // Check the actual edit against both the last confirmed value
     // and any candidate already waiting for an activity signal.
     func measuredChange(_ raw: Snapshot, after prior: Snapshot? = nil,
                         limit: Int = Guard.maxText, allowLag: Bool = false) -> ComposerRetry.Change? {
-        guard raw.valid, raw.selection.length == 0, raw.emptyMarker == nil else { return nil }
+        guard raw.valid, raw.selection.length == 0, !raw.value.isEmpty,
+              raw.emptyMarker == nil || Policy.isDocumentEditor(source) else { return nil }
         let before = prior?.removingMarker(marker) ?? old
         let next = raw.removingMarker(marker)
-        let slackEnd = nearSlackEnd(before) && nearSlackEnd(next)
-        // A draft first seen with text may already have one confirmed
-        // insertion. Allow retries only inside that span. Both untouched
-        // sides must still match, and this never changes its basis.
+        if Policy.isDocumentEditor(source) {
+            guard abs(next.value.utf16.count-before.value.utf16.count) <= limit else { return nil }
+            return documentEdit(from:before,to:next)?.kind
+        }
+        let composerEnd = nearComposerEnd(before) && nearComposerEnd(next)
+        // After an insertion in a prefilled composer, an earlier edit
+        // may create a second disjoint span. Verify an exact insertion
+        // against both snapshots before accepting it for a retry.
+        if basis == .insertion, !spans.isEmpty, !next.inferredCaret,
+           (1...limit).contains(next.value.utf16.count-before.value.utf16.count),
+           documentEdit(from:old,to:next)?.kind == .addition,
+           documentEdit(from:before,to:next)?.kind == .addition { return .addition }
         if !basis.wholeComposer, revisedSpan(in:next) == nil {
             // Before the first confirmed span, only a short append
             // beyond the observed end is eligible. Never import prefill.
             guard revisions == 0, spans.isEmpty else { return nil }
-            let shortAppend = slackEnd && nearSlackEnd(old) &&
+            let shortAppend = composerEnd && nearComposerEnd(old) &&
                 (1...12).contains(next.value.utf16.count - old.value.utf16.count) &&
                 next.value.utf16.starts(with:old.value.utf16)
-            guard shortAppend || (old.selection.location == old.value.utf16.count &&
+            guard shortAppend || replacesEndMarker(next) != nil || (old.selection.location == old.value.utf16.count &&
                                   growsAtEnd(raw,limit:12)) else { return nil }
         }
         let a = before.value.utf16, b = next.value.utf16
@@ -291,7 +628,7 @@ struct FieldDraft {
         // AX can report a new value with the previous caret for one
         // frame. Let it wait, but require a settled caret to confirm.
         let lagging = allowLag && delta > 0 && caret == a.count
-        if slackEnd {
+        if composerEnd {
             if shared == a.count && delta > 0 { return .addition }
             if shared == b.count && delta < 0 { return .deletion }
             if (1...3).contains(a.count - shared), (1...3).contains(b.count - shared),
@@ -336,6 +673,34 @@ struct FieldDraft {
         if start == right { return .addition }
         if start == caret { return .deletion }
         return .correction
+    }
+
+    // A paste may follow a click between reads. For a long, known draft
+    // the new real caret can independently locate it between two literal
+    // unchanged sides. The retry still requires renewed activity.
+    func interiorPaste(_ raw: Snapshot) -> Bool {
+        guard basis.wholeComposer, !raw.inferredCaret, raw.valid,
+              raw.selection.length == 0, old.selection.length == 0 else { return false }
+        let next = raw.removingMarker(marker)
+        let a = old.value.utf16, b = next.value.utf16
+        let added = b.count - a.count, end = next.selection.location, start = end - added
+        guard (17...Guard.maxText).contains(added), start >= 16, b.count-end >= 16 else { return false }
+        return a.prefix(start).elementsEqual(b.prefix(start)) &&
+            a.dropFirst(start).elementsEqual(b.dropFirst(end))
+    }
+
+    // A cleared Codex composer can already contain the next initial when
+    // we read it. Keep the old draft intact until short, independent growth
+    // confirms a new one. A prefilled or partially observed draft is ineligible.
+    func possibleNextDraft(_ next: Snapshot, at now: Date) -> Bool {
+        guard source == Policy.chatName, basis.wholeComposer, !blocked, revisions >= 3,
+              let last, now.timeIntervalSince(last) >= 1.2,
+              let age = next.activityAge, age.isFinite, age >= 1.2,
+              old.value.utf16.count >= 32, !old.inferredCaret, !next.inferredCaret,
+              old.selection == NSRange(location:old.value.utf16.count,length:0),
+              next.selection == NSRange(location:next.value.utf16.count,length:0),
+              next.value.count == 1, next.value.first?.isLetter == true else { return false }
+        return !old.value.hasPrefix(next.value) && !old.value.hasSuffix(next.value)
     }
 
     // A nonempty first read may be a hint or a prefilled draft. Never
@@ -395,15 +760,23 @@ struct FieldDraft {
     // forget the baseline and retain only previously confirmed fragments.
     mutating func observe(_ raw: Snapshot, recentActivity: Bool, now: Date = Date(), confirmedReplacement: Bool = false) -> Result {
         guard old.valid, raw.valid else { return .rejected }
-        let chat = source == Policy.chatName || source == "Slack"
+        let chat = isChat
         if chat, let padding = raw.emptyMarker {
             if !old.value.isEmpty { return .boundary }
             if !padding.isEmpty { marker = padding }
         }
         let next = raw.removingMarker(marker)
         if old.value.utf16.elementsEqual(next.value.utf16) { old = next; return .unchanged }
-        if next.value.isEmpty { return .boundary }
-        guard recentActivity, next.selection.length == 0 else { return .rejected }
+        let native = Policy.isDocumentEditor(source)
+        if next.value.isEmpty {
+            if native && recentActivity && !old.inferredCaret &&
+                (old.selection == NSRange(location:0,length:old.value.utf16.count) || old.value.count == 1) {
+                spans.removeAll()
+                return commit(next,at:now)
+            }
+            return .boundary
+        }
+        guard recentActivity, next.selection.length == 0, !hasSuggestion(next,at:now) else { return .rejected }
         if confirmedReplacement, chat, revisions == 0, basis == .insertion, !Guard.suspect(next.value) {
             basis = .replacement
             spans = [NSRange(location:0,length:next.value.utf16.count)]
@@ -429,7 +802,7 @@ struct FieldDraft {
             spans = [NSRange(location:0,length:next.value.utf16.count)]
             return commit(next,at:now)
         }
-        if chat, let span = revisedSpan(in:next) {
+        if chat, let span = revisedSpan(in:next) ?? replacesEndMarker(next) {
             spans = span.length == 0 ? [] : [span]
             return commit(next,at:now)
         }
@@ -441,7 +814,7 @@ struct FieldDraft {
         let hi = NSMaxRange(old.selection)
         var right = hi
         // Both snapshots can report a caret one polling interval behind.
-        let nearEnd = (nearSlackEnd(old) && nearSlackEnd(next)) ||
+        let nearEnd = (nearComposerEnd(old) && nearComposerEnd(next)) ||
             lo == before.length || end == after.length || (lo == 0 && end == 0) ||
             (before.length - lo <= 8 && after.length - end <= 8)
         // Some rich editors expose a stationary line break or zero-width
@@ -461,7 +834,13 @@ struct FieldDraft {
             }
             return nil
         }
-        if let edge = tailEdit() {
+        let interior = chat && !spans.isEmpty && delta > 0 && !nearEnd && !next.inferredCaret
+        if let change = native || interior ? documentEdit(from:old,to:next) : nil,
+           native || change.kind == .addition {
+            lo = change.start; right = change.right; end = change.end
+        } else if native {
+            return .rejected
+        } else if let edge = tailEdit() {
             lo = edge; right = edge + max(0,-delta); end = edge + max(0,delta)
         } else if old.selection.length == 0 && delta < 0 {
             // Backspace and forward delete have different caret movement.
@@ -516,7 +895,7 @@ struct FieldDraft {
 // the same focused composer, with the original draft still anchored.
 struct ComposerRetry {
     enum Decision { case wait, resume, replacement, finalAppend, split }
-    enum Change: String, Codable { case addition, deletion, correction, replacement, inconsistent }
+    enum Change: String, Codable { case addition, deletion, correction, replacement, inconsistent, completion }
     let change: Change
     private(set) var sample: Snapshot
     private let priorActivity: Date?
@@ -528,14 +907,34 @@ struct ComposerRetry {
     let reason: EditSummary.Interruption
 
     init?(_ snap: Snapshot, after draft: FieldDraft, reason: EditSummary.Interruption, now: Date) {
-        guard draft.source == Policy.chatName || draft.source == "Slack",
-              !draft.blocked, draft.old.valid, snap.valid, snap.emptyMarker == nil,
-              snap.selection.length == 0, snap.value.utf8.count <= Guard.maxText,
+        guard Policy.tracksEdits(draft.source),
+              !draft.blocked, draft.old.valid, snap.valid, !snap.value.isEmpty,
+              snap.emptyMarker == nil || Policy.isDocumentEditor(draft.source),
+              snap.selection.length == 0, snap.value.utf8.count <= Guard.maxText || Policy.isDocumentEditor(draft.source),
               !Guard.suspect(snap.value) else { return nil }
         activeTail = reason == .activity && draft.hasActiveTail(at:now)
         lastRead = now
+        // Some document reads extend past the moving caret and then shrink
+        // within a few frames. Hold this value only for comparison. In
+        // particular, it must never be used as the text of a confirmed edit.
+        if reason == .value || reason == .activity, draft.hasSuggestion(snap,at:now) {
+            priorActivity = nil
+            change = .completion
+            sample = snap
+            time = now
+            self.reason = reason
+            return
+        }
+        if reason == .activity, draft.possibleNextDraft(snap,at:now) {
+            priorActivity = nil
+            change = .replacement
+            sample = snap
+            time = now
+            self.reason = reason
+            return
+        }
         if reason == .activity, let age = snap.activityAge, age.isFinite, age >= Snapshot.recentActivityWindow,
-           let kind = draft.measuredChange(snap,allowLag:true) {
+           let kind = draft.measuredChange(snap,allowLag:true) ?? (draft.interiorPaste(snap) ? .addition : nil) {
             priorActivity = now.addingTimeInterval(-age)
             change = kind
             sample = snap
@@ -543,6 +942,7 @@ struct ComposerRetry {
             self.reason = reason
             return
         }
+        guard Policy.isChat(draft.source) else { return nil }
         priorActivity = nil
         if (reason == .activity || reason == .value) && draft.couldStartReplacement(snap) {
             change = .replacement
@@ -565,6 +965,34 @@ struct ComposerRetry {
     }
 
     mutating func decision(_ next: Snapshot, draft: FieldDraft, recent: Bool, now: Date) -> Decision {
+        if change == .completion {
+            // Notes can expose the complete suggestion for many reads while
+            // advancing only the caret. Never use the suggestion as a new
+            // baseline during that interval. Its suffix can change or vanish.
+            guard (0...1.1).contains(now.timeIntervalSince(time)),
+                  (0...0.25).contains(now.timeIntervalSince(lastRead)), next.valid,
+                  next.selection.length == 0, !next.inferredCaret, !Guard.suspect(next.value) else { return .split }
+            if draft.matches(next) { return .resume }
+            let caret = next.selection.location, previous = sample.selection.location
+            guard let remaining = draft.completionRemainder(next), caret >= previous,
+                  next.value.utf16.prefix(previous).elementsEqual(sample.value.utf16.prefix(previous)) else { return .split }
+            if caret - previous > 4 {
+                // Accepting a whole word can jump over the remaining letters
+                // and add a space. Require the proposed word to appear intact.
+                let end = draft.old.selection.location + sample.value.utf16.count - draft.old.value.utf16.count
+                guard remaining == 0, (0...3).contains(caret-end),
+                      next.value.utf16.prefix(end).elementsEqual(sample.value.utf16.prefix(end)) else { return .split }
+            }
+            // Confirm only the actual current value with independent input,
+            // at the end of the text, including when the caret catches up
+            // without a value change. No suffix is copied from a past read.
+            if remaining == 0 && recent {
+                return draft.matchesNotifiedEdit(next) ? .resume : .split
+            }
+            lastRead = now
+            sample = next
+            return .wait
+        }
         if let priorActivity {
             // The editor can update several times before macOS advances
             // its elapsed-activity clock. Bound both the entire wait and
@@ -590,16 +1018,19 @@ struct ComposerRetry {
                 if event.timeIntervalSince(priorActivity) > 0.1,
                    (-0.55...0).contains(event.timeIntervalSince(time)) { return .finalAppend }
             }
-            guard next.value.utf8.count <= Guard.maxText, !Guard.suspect(next.value),
-                  draft.measuredChange(next,allowLag:!recent) != nil else { return .split }
+            guard next.value.utf8.count <= Guard.maxText || Policy.isDocumentEditor(draft.source),
+                  !Guard.suspect(next.value),
+                  draft.measuredChange(next,allowLag:!recent) != nil || draft.interiorPaste(next) else { return .split }
             // The empty paragraph marker can appear a frame after the
             // text. Compare normalized values, just as commit does.
             let repeated = draft.matches(next,after:sample)
-            // A delayed newline can be followed by an entire pasted
-            // paragraph. Only a literal append after the pending value,
-            // in a known draft and with fresh activity, can exceed 12.
+            // Several complete pastes can arrive during one delayed activity
+            // update. Keep exact appends provisional under the same deadline.
+            // The independent timestamp check below still gates every commit.
             guard repeated || draft.measuredChange(next,after:sample,limit:12) != nil ||
-                    (recent && draft.appendsToPending(next,after:sample)) else { return .split }
+                    draft.capitalizedAppend(from:sample,to:next) ||
+                    (activeTail && draft.revisesPendingLetter(from:sample,to:next)) ||
+                    draft.appendsToPending(next,after:sample) else { return .split }
             if recent {
                 // A stable value needs a signal near the first change.
                 // A new, compatible edit can also confirm a growing run.
@@ -640,7 +1071,13 @@ struct ComposerRetry {
             // activity confirmation. A repeated sample or a timer never counts.
             guard next.selection.location == next.value.utf16.count,
                   draft.growsAtEnd(next,after:sample,limit:9) else { return .split }
-            if recent { return .replacement }
+            if recent {
+                if draft.basis.wholeComposer {
+                    guard let age = next.activityAge, (0..<Snapshot.recentActivityWindow).contains(age),
+                          now.addingTimeInterval(-age).timeIntervalSince(time) >= -0.55 else { return .split }
+                }
+                return .replacement
+            }
             guard next.value.utf16.count <= 3 else { return .split }
             sample = next
             return .wait

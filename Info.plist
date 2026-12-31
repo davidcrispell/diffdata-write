@@ -6,11 +6,14 @@
   <key>CFBundleName</key><string>DiffData Write</string>
   <key>CFBundleIdentifier</key><string>org.diffdata.write</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.6.12</string>
-  <key>CFBundleVersion</key><string>23</string>
+  <key>CFBundleShortVersionString</key><string>0.6.35</string>
+  <key>CFBundleVersion</key><string>46</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSAccessibilityUsageDescription</key><string>Read edits in the selected writing apps while recording.</string>
-  <key>NSScreenCaptureUsageDescription</key><string>Estimate text changes in the active Google Docs window on this Mac. Images are never saved.</string>
+  <key>NSAccessibilityUsageDescription</key><string>Read selected writing fields, match enabled replies and check mute and leave controls during a Meet transcript.</string>
+  <key>NSScreenCaptureUsageDescription</key><string>Read Google Docs edits when enabled or transcribe Safari playback when you start an audio session. Images are never saved.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Transcribe audio playing in Safari on this Mac during a session you start.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Transcribe your default microphone during a voice note or an opted-in Google Meet session. Audio is not saved.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Turn speech into text using on-device recognition for a session you start. DiffData requires offline recognition.</string>
 </dict></plist>

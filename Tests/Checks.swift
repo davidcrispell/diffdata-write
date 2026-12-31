@@ -3,6 +3,7 @@ import AppKit
 import CoreText
 import SwiftUI
 import Vision
+import AVFoundation
 
 private var count = 0
 private var failures = 0
@@ -2894,6 +2895,125 @@ private func paragraphBoundaries() {
     check(!unknown.appendsToPending(pasted,after:starting),"a delayed paste cannot start a draft on pre-existing text")
 }
 
+@MainActor private func delayedBatchEdits(_ root: URL) throws {
+    step("Delayed activity across repeated pastes, caret jumps and long chat drafts")
+    let key = FieldID(pid:43,field:AXUIElementCreateApplication(43),context:"local",composer:
+        ComposerLocation(window:AXUIElementCreateApplication(44),role:"AXTextArea",identifier:nil,bounds:nil))
+    let t = Date()
+    func recorder(_ name: String) -> Recorder {
+        let r = Recorder(options:Options(["--record","--no-prompts"]),base:root.appendingPathComponent(name),simulated:true)
+        r.appear()
+        return r
+    }
+    func send(_ r: Recorder, _ source: String, _ value: String, _ ms: Int, _ age: Int, _ position: Int? = nil) {
+        var value = snap(value,position)
+        value.activityAge = Double(age)/1000
+        r.observe(.field(key,source,value,age < 850),now:t.addingTimeInterval(Double(ms)/1000))
+    }
+    let block = String(repeating:"words\n",count:53)+"again"
+    check(block.utf16.count == 323,"synthetic repeated block length")
+    for source in ["Slack",Policy.chatName] {
+        let r = recorder("burst-" + source)
+        send(r,source,"\n",0,716)
+        for (n,ms,age) in [(1,138,853),(1,155,870),(2,276,992),(2,424,640),(3,457,673),
+                           (4,609,824),(5,796,511),(6,928,643)] {
+            let text = String(repeating:block,count:n)
+            send(r,source,text,ms,age,text.utf16.count-n)
+        }
+        send(r,source,"\n",1090,742)
+        check(r.entries.map(\.text) == [String(repeating:block,count:6)],"keep all six appends as one \(source) draft")
+        check(r.entries.first?.edit?.basis == .draft,"a burst keeps its initial empty baseline")
+        r.stop()
+
+        let idle = recorder("no-renewal-" + source)
+        send(idle,source,"",0,710)
+        send(idle,source,block,145,855)
+        send(idle,source,block+block,310,1020)
+        send(idle,source,block+block,510,1220)
+        send(idle,source,block+block,735,1445)
+        send(idle,source,block+block,860,530)
+        idle.stop()
+        check(idle.entries.isEmpty,"a second paste cannot renew the activity deadline for \(source)")
+    }
+
+    let source = Policy.chatName
+    let r = recorder("long-delayed")
+    let header = String(repeating:"line data\n",count:13)+"hi"
+    let paste = String(repeating:"second line\n",count:33)+"more words."
+    check(header.utf16.count == 132 && paste.utf16.count == 407,"long draft fixture lengths")
+    func read(_ text:String,_ ms:Int,_ age:Int,_ cursor:Int? = nil) {
+        send(r,source,text,ms,age,cursor ?? max(0,text.utf16.count-5))
+    }
+    read("",35000,1150)
+    read(header,35266,670)
+    read(header,36021,924)
+    for ms in stride(from:36150,through:37310,by:140) {
+        r.observe(.unavailable(key.pid,"editor busy"),now:t.addingTimeInterval(Double(ms)/1000))
+    }
+    read(header,37417,820)
+    read(header,37539,942)
+    read(header+"\n",37664,1068)
+    read(header+"\n",37700,1104)
+    read(header+"\n\n",37742,1145)
+    read(header+"\n\n",37837,1240)
+    let first = header+"\n\n"+paste
+    read(first,37958,1361)
+    read(first,38117,520)
+    let typed = first+String(repeating:"a",count:67)
+    read(typed+"oops",51820,724)
+    read(typed+"oops",51954,858)
+    read(typed,52038,938)
+    read(typed,52118,521)
+    read(typed,52396,799)
+    read(typed+paste,52536,939)
+    read(typed+paste,52669,572)
+    let next = typed+paste+String(repeating:"b",count:144)
+    read(next,71424,828)
+    read(next,71581,984)
+    let third = next+" "+paste
+    for (ms,age) in [(71674,1077),(71722,1125),(71861,1264),(72001,1404),(72145,549)] {
+        read(third,ms,age)
+    }
+    let prefix = String(third.prefix(40)), suffix = String(third.dropFirst(40))+"!"
+    read(third+"!",72263,667)
+    read(third+"!",74100,1004)
+    for (n,ms,age) in [(1,74180,1084),(2,74271,1174),(3,74376,1280),(3,74527,1431),(4,74573,1476),(5,74661,565)] {
+        read(prefix+String("early".prefix(n))+suffix,ms,age,40+n)
+    }
+    read("",74900,804)
+    let final = prefix+"early"+suffix
+    check(r.entries.map(\.text) == [final],"recover three pastes, backspacing and an earlier insertion with no loss")
+    let file = root.appendingPathComponent("burst.jsonl")
+    check(r.finishExport(to:file),"export long draft")
+    let data = try Data(contentsOf:file)
+    let rows = try data.split(separator:10).map { try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any] }
+    check(rows.compactMap { $0["text"] as? String } == [final] &&
+          rows.first?["hasGaps"] as? Bool == false,"export one continuous draft, with every intentional repeat")
+
+    let p = recorder("marker")
+    let base = String(repeating:"prefill\n",count:399)+"notes"
+    send(p,source,base+"\n",2700,10604,3190)
+    send(p,source,base+"a",2849,10753,3190)
+    send(p,source,base+"ab",2934,10838,3191)
+    send(p,source,base+"abc",3076,10979,3192)
+    send(p,source,base+"abc",3114,518,3192)
+    send(p,source,base+"abcd",3137,541,3193)
+    send(p,source,base+"abcd"+paste,3400,805)
+    p.changeFocus()
+    check(p.entries.map(\.text) == ["abcd"+paste] && p.entries.first?.edit?.basis == .insertion,
+          "recover a marker replacement without ever saving the 3,197 earlier characters")
+    let unknown = FieldDraft(snap(base+"x"),source:source)
+    check(unknown.measuredChange(snap(base+"y")) == nil,"an ordinary last character is not a placeholder")
+    p.stop()
+    let gap = recorder("changed-while-away")
+    send(gap,source,"",0,2000)
+    send(gap,source,header,160,500)
+    gap.observe(.unavailable(key.pid,"busy"),now:t.addingTimeInterval(1.45))
+    send(gap,source,header+"other text",1600,610)
+    gap.stop()
+    check(gap.entries.map(\.text) == [header],"a changed value cannot come back across a long read gap")
+}
+
 private func exportQuality() {
     step("Separate submission evidence, complete drafts, partial observations and OCR")
     func assess(_ method:Entry.Method,_ text:String,_ edit:EditSummary?=nil) -> WritingRecord.Quality {
@@ -2999,14 +3119,925 @@ private func noisyParagraphs() {
     check(draft.finish() == nil,"a clean deletion back to the initial page still removes the estimate")
 }
 
+private func nativeSuggestions() {
+    step("Native suggestions in the middle of notes and active corrections")
+    let time = Date(), left = "🌿 Original.\n", right = "\nPre-existing paragraph."
+    func read(_ text: String, _ position: Int? = nil) -> Snapshot {
+        snap(left+text+right,left.utf16.count+(position ?? text.utf16.count))
+    }
+    for app in ["Notes","Pages"] {
+        var d = FieldDraft(read(""),source:app)
+        _ = d.observe(read("Walk d"),recentActivity:true,now:time)
+        let id = d.entry?.id
+        let hint = read("Walk down",7)
+        check(d.observe(hint,recentActivity:true,now:time) == .rejected && d.fragments == ["Walk d"],
+              "two suggested characters cannot enter a checkpoint")
+        guard let pending = ComposerRetry(hint,after:d,reason:.value,now:time) else {
+            check(false,"a suggestion above another paragraph can wait")
+            continue
+        }
+        var retry = pending
+        func after(_ next: Snapshot, _ dt: Double, _ active: Bool = true) -> ComposerRetry.Decision {
+            retry.decision(next,draft:d,recent:active,now:time.addingTimeInterval(dt))
+        }
+        check(after(read("Walk down",8),0.06) == .wait,"a moving caret alone cannot accept a suggestion")
+        check(after(read("Walk down"),0.14,false) == .wait,"reaching the end without new input stays provisional")
+        check(after(read("Walk down"),0.19) == .resume,"verified input can confirm a settled word")
+        retry = pending
+        check(after(read("Walk down"),0.32) == .split,"a read gap discards a pending word")
+        retry = pending
+        check(after(snap(left+"Walk down\nDifferent paragraph.",left.utf16.count+9),0.10) == .split,
+              "changing the untouched suffix invalidates the edit")
+        retry = pending
+        check(after(read("Walk door to a new place"),0.1) == .split,"a large unrelated jump cannot confirm a word")
+        retry = pending
+        var inferred = read("Walk down")
+        inferred.inferredCaret = true
+        check(after(inferred,0.06) == .split,"a fallback caret cannot accept a word")
+        retry = pending
+        check(after(read("Walk down"),0.12) == .resume,"the same visible text can settle before a suffix")
+        check(d.observe(read("Walk down"),recentActivity:true,now:time) == .changed &&
+              d.fragments == ["Walk down"] && d.entry?.id == id,"keep only the typed range in one entry")
+        var unowned = FieldDraft(snap("its a very long pre-existing line with a word to correct."),source:app)
+        _ = unowned.observe(snap(unowned.old.value+" Add"),recentActivity:true,now:time)
+        let corrected = snap("it’s a very long pre-existing line with a word to correct. Add ")
+        check(unowned.observe(corrected,recentActivity:true,now:time) == .rejected &&
+              unowned.fragments == [" Add"],"do not claim a correction that crosses pre-existing text")
+    }
+}
+
+private func localParagraphs() {
+    step("Track only the verified paragraph between stable neighbors")
+    let head = "Original. ", draft = "Fresh morning li"
+    let old = pages(["Header one",head+draft,"Unrelated row"])
+    let wrapped = pages(["Header 0ne",head+"Fresh morning","light","Unrelated row"])
+    check(old.followingParagraph(draft,to:wrapped) == "Fresh morning\nlight",
+          "one real wrap may push the lower paragraph down")
+    check(old.followingParagraph(draft,to:pages(["Header 0ne",head+"Fresh morning","light","Replaced row"])) == nil,
+          "a different neighbor cannot justify the extra row")
+    check(old.followingParagraph(draft,to:pages(["Header one",head+draft,"Unrelated row","Another row"])) == draft,
+          "a subsequent change elsewhere cannot extend the draft")
+    check(old.followingParagraph(draft,to:pages(["Header one",head+"Fresh morning","Unrelated row"])) == "Fresh morning",
+          "a deletion cannot absorb the following paragraph")
+    let twice = pages([head+draft,"Other",head+draft,"End"])
+    check(twice.followingParagraph(draft,to:twice) == nil,"duplicate paragraph anchors are ambiguous")
+    let baseline = pages(["Heading 1","Fixed row","Body.","Later paragraph"])
+    let changed = pages(["Heading I","Fixed row","Body. Six","Later paragraph"])
+    check(baseline.localAppend(in:changed)?.head == "Body.","an unrelated glyph change leaves one possible append")
+    check(baseline.localAppend(in:pages(["Heading I","Fixed row","Body. Six","Later paragraph too"])) == nil,
+          "two growing lines cannot establish a draft")
+    check(baseline.localAppend(in:pages(["Unrelated","Fixed row","Body. Six","Later paragraph"])) == nil,
+          "a replaced heading cannot establish a draft")
+    let start = Date()
+    for action in ["static","expired","moved","scroll","growth"] {
+        var d = DocumentDraft(target)
+        let body = "The lights came on"
+        let plain = ["Original heading",body,"Lower text"]
+        let first = ["OriginaI heading",body,"near","Lower text"]
+        func step(_ rows: [String], _ t: Double, _ scroll: Double = 99) -> Entry? {
+            d.accept(page:pages(rows),at:start.addingTimeInterval(t),activity:0.08,scroll:scroll)
+        }
+        _ = step(["Original heading","Lower text"],0)
+        _ = step(plain,0.28)
+        let id = d.preview?.id
+        _ = step(first,0.56)
+        check(id != nil && d.preview?.text == body && d.lineEvidence == .wrapWaiting,
+              "a new row without a visible moved word remains provisional")
+        let next = action == "static" ? first : ["OriginaI heading",body,"near the lake",action == "moved" ? "Other text" : "Lower text"]
+        let result = step(next,action == "expired" ? 1.8 : 0.84,action == "scroll" ? 0.05 : 99) ?? d.finish()
+        check(result?.id == id && result?.text == (action == "growth" ? body+"\nnear the lake" : body),
+              "a new adjacent row requires timely growth and stable neighbors (\(action))")
+    }
+    for action in ["idle","same","scroll","sensitive","growth"] {
+        var draft = DocumentDraft(target)
+        _ = draft.accept(page:baseline,at:start,activity:99,scroll:99)
+        _ = draft.accept(page:changed,at:start.addingTimeInterval(0.28),activity:0.06,scroll:99)
+        check(draft.preview == nil && draft.lineEvidence == .localWaiting,"a single noisy observation stays private")
+        let extra = action == "sensitive" ? " password=value" : " more"
+        let next = action == "same" ? changed : pages(["Heading I","Fixed row","Body. Six"+extra,"Later paragraph"])
+        _ = draft.accept(page:next,at:start.addingTimeInterval(0.56),activity:action == "idle" ? 4 : 0.06,
+                         scroll:action == "scroll" ? 0.04 : 99)
+        let result = draft.finish()
+        check(action == "growth" ? result?.text == " Six more" : result == nil,
+              "only fresh, matching growth may confirm a noisy line (\(action))")
+    }
+}
+
+// Fake AX nodes expose no system UI. The production walker consumes these
+// directly, including the baseline and completion controls.
+private final class ChatFixture: ChatHierarchy {
+    let identity: AXUIElement
+    var traits: ChatTraits?
+    weak var parentInChat: ChatFixture?
+    var chatBounds: CGRect?
+    var pageURL: URL?
+    var childrenInChat: [ChatFixture]? {
+        didSet { childrenInChat?.forEach { $0.parentInChat = self } }
+    }
+    private let label: String
+    private let value: String?
+    private(set) var reads = 0
+    private static var number: pid_t = 15000
+    init(_ role: String, _ value: String? = nil, label: String = "", children: [ChatFixture]? = nil) {
+        Self.number += 1
+        identity = AXUIElementCreateApplication(Self.number)
+        traits = ChatTraits(role:role)
+        self.label = label; self.value = value; self.childrenInChat = children
+        children?.forEach { $0.parentInChat = self }
+    }
+    func chatLabel() -> String { reads += 1; return label }
+    func chatValue() -> String? { reads += 1; return value }
+}
+
+@MainActor private func replySettings(_ root: URL) throws {
+    step("One reply scope, preserving old choices across cancel, save and relaunch")
+    var p = Policy()
+    check(p.replyScope == .off && p.replyScopes == [.off,.agents,.withChatGPT],"new projects start with replies off")
+    p.agentReplies = true
+    let old = try JSONDecoder().decode(Policy.self,from:JSONEncoder().encode(p))
+    check(old.replyScope == .agents && !old.readChatGPT,"upgrading a local reply choice never starts visible ChatGPT capture")
+    p.replyScope = .withChatGPT
+    check(p.readChatGPT && p.collectReplies,"one selection opts in to both desktop and local replies")
+    p.replyScope = .agents
+    check(!p.readChatGPT && p.visibleChatGPT == nil && p.collectReplies,"choosing just agents clears the desktop permission")
+    p.replyScope = .withChatGPT
+    p.apps.removeValue(forKey:Policy.codexID)
+    p.normalizeReplies()
+    p.replyScope = .withChatGPT
+    check(p.replyScope == .agents && p.visibleChatGPT == nil && p.replyScopes == [.off,.agents],"unavailable desktop sources cannot opt in")
+    p.enableWritingSources()
+    check(p.replyScope == .agents,"reselecting sources cannot silently expand a previous choice")
+    p.replyScope = .off
+    check(!p.collectReplies && p.visibleChatGPT == nil && p.agentReplies == nil,"replies off clears both choices")
+    p.apps.removeAll(); p.tools.removeAll()
+    check(p.replyScopes == [.off],"no agent means no reply options")
+
+    let path = root.appendingPathComponent("reply-settings")
+    let r = Recorder(options:Options(["--show"]),base:path,simulated:true)
+    r.appear(); r.simulateAccess(true,screen:true)
+    r.policy = old
+    r.confirmSetup()
+    check(r.live && !r.policy.readChatGPT,"previous agent opt-in is respected")
+    r.configure()
+    r.policy.replyScope = .withChatGPT
+    r.cancelSetup()
+    check(r.live && r.policy.replyScope == .agents,"cancel restores the old project scope")
+    r.configure()
+    r.policy.replyScope = .withChatGPT
+    r.confirmSetup()
+    check(r.live && r.policy.readChatGPT,"saving the broader scope activates the desktop reader")
+    try render(r,"desktop-enabled")
+    r.pause()
+    let next = Recorder(options:Options(["--show"]),base:path,simulated:true)
+    next.appear()
+    check(next.policy.readChatGPT && next.policy.replyScope == .withChatGPT,"saved permission survives relaunch")
+}
+
+@MainActor private func chatLayouts() {
+    step("Locate a focused desktop conversation above the composer and verify the submitted turn")
+    let question = "alright lets see!"
+    let lines = ["DiffData response capture test — build 28.",
+                 "The silver kite floated above three red rooftops, turned twice, and landed beside a yellow bicycle. 🪁",
+                 "Let’s see whether this entire response appears as one linked assistant message.",
+                 "End of test."]
+    let answer = lines.joined(separator:"\n\n")
+    func text(_ s: String) -> ChatFixture { ChatFixture("AXStaticText",s) }
+    func heading(_ s: String) -> ChatFixture { ChatFixture("AXHeading",s) }
+    func button(_ s: String) -> ChatFixture { ChatFixture("AXButton",label:s) }
+    func list(_ x: CGFloat, _ children: [ChatFixture]) -> ChatFixture {
+        let box = ChatFixture("AXScrollArea",children:children)
+        box.chatBounds = CGRect(x:x,y:60,width:620,height:470)
+        return box
+    }
+    for native in [true,false] {
+        let editor = ChatFixture("AXTextArea")
+        editor.chatBounds = CGRect(x:220,y:550,width:500,height:44)
+        let send = button("Send message")
+        let form = ChatFixture(native ? "AXToolbar" : "AXGroup",children:[editor,send])
+        let old = text("Prior message"), side = text("Another private conversation")
+        let nav = ChatFixture("AXGroup",children:[list(180,[side])])
+        nav.traits?.subrole = "AXLandmarkNavigation"
+        let other = list(840,[side])
+        let pane = list(180,[old])
+        let wrap = ChatFixture("AXGroup",children:[pane])
+        let page = ChatFixture(native ? "AXWindow" : "AXWebArea",children:[nav,other,form,wrap])
+        if !native { page.pageURL = URL(string:"app://-/index.html#/thread/one?view=chat") }
+        func scan(_ base: ChatBaseline?, stopped: Bool = false) -> DesktopReplySample {
+            DesktopChatReader.inspect(editor,window:page.identity,appID:Policy.codexID,before:base,
+                                      prompt:base == nil ? nil : question+" ",sawStop:stopped)
+        }
+        let start = scan(nil)
+        guard let base = start.baseline else { check(false,"read baseline for native=\(native)"); continue }
+        check(base.pane.map { CFEqual($0,pane.identity) } == true && old.reads == 0 && side.reads == 0,
+              "identify a chat after the editor by geometry only, native=\(native)")
+        check(base.route == (native ? nil : "one"),"use a scoped conversation route when present")
+        let q = text(question)
+        let body = lines.map { ChatFixture("AXParagraph",children:[text($0)]) }
+        let contents = [old,heading("You said:"),q,heading("ChatGPT said:")] + body
+        pane.childrenInChat = contents
+        form.childrenInChat = [editor,ChatFixture("AXGroup",children:[button("Stop generating")])]
+        let stream = scan(base)
+        check(stream.status == .streaming && stream.stopControl && q.reads == 0,"Stop in an adjacent button group defers extraction")
+        form.childrenInChat = [editor,send]
+        check(scan(base).status == .noFinish,"an always-present Send button does not prove completion")
+        let ready = scan(base,stopped:stream.stopControl)
+        check(ready.status == .checking && ready.answer == answer,"a labeled turn can finish when Stop changes back to Send")
+        pane.childrenInChat = [old,q] + body
+        check(scan(base,stopped:true).answer == nil,"Stop and Send never identify an unmarked response by themselves")
+        pane.childrenInChat = contents + [button("Good response")]
+        check(scan(base).answer == answer && old.reads == 0 && side.reads == 0,
+              "read the complete focused answer without opening prior or adjacent conversations")
+        let secret = text("secret")
+        secret.traits?.protected = true
+        pane.childrenInChat = contents + [secret,button("Good response")]
+        check(scan(base).status == .rejected && secret.reads == 0,"protected leaves block a rendered answer")
+        page.childrenInChat = [form,wrap,list(185,[side])]
+        check(scan(base).status == .ambiguous && side.reads == 0,"competing aligned panes are never guessed")
+        page.childrenInChat = [other,form,nav]
+        check(scan(base).status == .noPane && side.reads == 0,"a lost pane never falls through to an off-axis conversation")
+        if native {
+            check(scan(nil).status == .noPane && side.reads == 0,"no native window-wide fallback")
+            continue
+        }
+        page.childrenInChat = [wrap,form]
+        page.pageURL = URL(string:"https://chatgpt.com/c/two")
+        check(scan(base).status == .changed,"a different route in the same web area invalidates the turn")
+        page.pageURL = URL(string:"https://chatgpt.com.example.org/c/one")
+        check(scan(nil).status == .unsafePage,"a non-chat page cannot supply a baseline")
+        page.pageURL = URL(string:"https://chatgpt.com/c/one")
+        editor.chatBounds = nil
+        page.childrenInChat = [nav,old,form]
+        let web = scan(nil).baseline
+        page.childrenInChat = [nav]+contents+[button("Copy response"),form]
+        check(web?.route == "one" && web?.pane == nil && scan(web).answer == answer,"ordered web fallback works without geometry")
+        let many = (0..<10).map { _ in ChatFixture("AXGroup",children:(0..<10).map { _ in text("unused") }) }
+        page.childrenInChat = [ChatFixture("AXGroup",children:many),form]
+        check(scan(nil).status == .limit,"incomplete pane discovery fails closed")
+        check(side.reads == 0,"navigation and adjacent conversation bodies stay unread")
+    }
+}
+
+@MainActor private func desktopResponses(_ root: URL) throws {
+    step("ChatGPT Work and Claude desktop without local transcripts, exact text and linked exports")
+    let page = AXUIElementCreateApplication(812), window = AXUIElementCreateApplication(811)
+    let editor = AXUIElementCreateApplication(810)
+    let place = ComposerLocation(window:window,role:"AXTextArea",identifier:"composer",bounds:nil)
+    let prior = ChatFixture("AXStaticText","an old reply")
+    let outside = ChatFixture("AXStaticText","sidebar secret")
+    let sidebar = ChatFixture("AXGroup",children:[outside])
+    sidebar.traits?.subrole = "AXLandmarkNavigation"
+    func text(_ s: String) -> ChatFixture { ChatFixture("AXStaticText",s) }
+    func heading(_ s: String) -> ChatFixture { ChatFixture("AXHeading",s) }
+    func button(_ s: String) -> ChatFixture { ChatFixture("AXButton",label:s) }
+    let question = "Can you run the kite test?"
+    let lines = ["DiffData agent response test begins.",
+                 "The violet kite rose 17 meters above the lake, drifted west, and landed in a pine tree. 🪁",
+                 "Ideally, this entire message should appear as a single agent response linked to your preceding prompt, including the paragraph breaks, punctuation, and emoji.",
+                 "DiffData agent response test ends."]
+    let answer = lines.joined(separator:"\n\n")
+    let q = text(question)
+    let blocks = lines.map { ChatFixture("AXParagraph",children:[text(String($0.prefix(8))),text(String($0.dropFirst(8)))]) }
+    let transcript = [heading("You said:"),q,button("Edit message"),heading("ChatGPT said:")] + blocks + [button("Copy"),button("Good response")]
+    let start = ChatScan.inspect([prior,sidebar],page:page,route:"test",before:nil,prompt:nil,deadline:Date().addingTimeInterval(2))
+    check(start.baseline != nil && prior.reads == 0 && outside.reads == 0,"no existing chat or navigation text is read for a baseline")
+    func capture(_ nodes: [ChatFixture], prompt: String = question, route: String = "test",
+                 here: AXUIElement = page) -> DesktopReplySample {
+        let main = ChatFixture("AXGroup",children:[sidebar,prior]+nodes)
+        return ChatScan.inspect([main],page:here,route:route,before:start.baseline,prompt:prompt,deadline:Date().addingTimeInterval(2))
+    }
+    let result = capture(transcript,prompt:question+" ")
+    check(result.answer == answer && result.status == .checking,"Work Mode rendered answer retains all four paragraphs, punctuation and emoji")
+    let footer = text("Old footer")
+    let oldPage = ChatScan.inspect([footer,prior],page:page,route:"test",before:nil,prompt:nil,deadline:Date().addingTimeInterval(2))
+    let changing = ChatFixture("AXGroup",children:[footer,text("transient")])
+    let above = ChatScan.inspect([changing]+Array(transcript.reversed())+[prior],page:page,route:"test",
+                                 before:oldPage.baseline,prompt:question,deadline:Date().addingTimeInterval(2))
+    check(above.answer == answer && footer.reads == 0,"a changed footer does not obscure a new turn above it")
+    check(capture(transcript,route:"other").status == .changed &&
+          capture(transcript,here:window).status == .changed,"switching conversations or pages ends the match")
+    check(capture(transcript,prompt:"Can you run").status == .noPrompt,"partial prompt is insufficient")
+    check(capture(transcript + [button("Stop generating")]).status == .streaming,"Stop blocks even a complete-looking reply")
+    check(capture([heading("You said: "+question),heading("Claude responded: Initial")]).status == .noFinish,
+          "a stable partial answer without completion controls is never enough")
+    check(capture([q,button("Edit message"),text("Answer"),button("Copy")]).answer == "Answer","adjacent edit and copy controls identify a bubble layout")
+    check(capture([q,text("unscoped content"),button("Copy")]).answer == nil,"a generic copy button is insufficient")
+    check(capture([q,button("Copy"),text("First"),button("Good response"),text("Second"),button("Good response")]).answer == nil,
+          "a second answer cannot get attached to the old prompt")
+    check(capture([q,button("Edit"),button("Show reasoning"),text("tool result"),button("Good response")]).answer == nil,
+          "unlabeled tool output is not an answer")
+    let privateText = text("private reasoning")
+    let activity = ChatFixture("AXGroup",label:"Thinking",children:[privateText])
+    check(capture([heading("You said: "+question),activity,heading("ChatGPT said:"),text("Final"),button("Copy response")]).answer == "Final"
+          && privateText.reads == 0,"skip reasoning containers and keep a separate labeled final answer")
+    check(capture([heading("You said: "+question),text("progress"),heading("ChatGPT said:"),text("Final"),button("Good response")]).answer == "Final","only text following the answer boundary qualifies")
+    check(capture([heading("You said: "+question),heading("ChatGPT said: Answer"),button("Good response"),
+                   heading("You said: another question")]).answer == nil,"newer turns cannot be crossed")
+    let secret = text("protected")
+    secret.traits?.protected = true
+    check(capture(transcript + [secret]).status == .rejected && secret.reads == 0,"protected controls are skipped before reading")
+    check(capture(Array(repeating:text("long"),count:500)).status == .limit,"fail closed on incomplete tree walks")
+    let claude = [heading("You said: "+question),heading("Claude responded: "+answer),button("Copy response")]
+    check(capture(claude).answer == answer,"Claude inline heading retains the answer")
+    let group = [ChatFixture("AXArticle",label:"User message",children:[q]),
+                 ChatFixture("AXGroup",label:"Assistant message",children:blocks+[button("Copy response")])]
+    check(capture(group).answer == answer,"speaker-labeled message groups")
+    let nested = [ChatFixture("AXHeading",children:[text("You said:")]),q,
+                  ChatFixture("AXHeading",children:[text("ChatGPT said:")]),text("Full answer"),button("Copy")]
+    check(capture(nested).answer == "Full answer","accessible heading with only a static text child")
+    check(capture([ChatFixture("AXArticle",children:[q]),ChatFixture("AXArticle",children:[text("Done"),button("Good response")])]).answer == "Done",
+          "distinct message articles plus assistant feedback establish boundaries")
+    check(capture([heading("You said:"),q,text("user continuation"),button("Good response")]).answer == nil,
+          "a match at the start of a longer prompt cannot create a reply")
+    check(capture([q,button("Edit"),text(question),button("Copy response")]).answer == question,
+          "a true echo with separate controls is valid")
+    check(capture([heading("You said: "+question),heading("ChatGPT said:"),text("First"),button("Copy"),
+                   heading("ChatGPT said:"),text("Second"),button("Copy")]).answer == nil,"multiple assistant answers are ambiguous")
+    let bad = ChatFixture("AXGroup",children:Array(repeating:text("ab"),count:2001))
+    check(capture([q,button("Edit"),bad,text("suffix"),button("Copy")]).status == .limit,
+          "an oversized section cannot silently leave a reply suffix")
+    check(prior.reads == 0 && outside.reads == 0,"old text and sidebars stay outside the reply slice")
+
+    func box(_ children: [ChatFixture]) -> ChatFixture { ChatFixture("AXGroup",children:children) }
+    func paired(_ nodes: [ChatFixture], sawStop: Bool = true) -> DesktopReplySample {
+        ChatScan.inspect([box([prior]+nodes)],page:page,route:"test",before:start.baseline,
+                         prompt:question+" ",deadline:Date().addingTimeInterval(2),sawStop:sawStop)
+    }
+    let ask = box([q,box([button("Copy")])])
+    let plain = box(blocks+[box([button("Copy")])])
+    let marked = box(blocks+[box([button("Copy message")])])
+    check(paired([ask,plain]).answer == answer,"two separate copy actions after Stop can identify an unlabeled turn")
+    check(paired([ask,plain],sawStop:false).answer == nil,"two bare Copy buttons need a witnessed generation")
+    check(paired([q,button("Copy"),text("unscoped"),button("Copy")]).answer == nil,"controls without separate groups cannot pair generic copies")
+    check(paired([ask,button("Stop generating"),plain]).status == .streaming,"Stop still blocks two completed-looking bubbles")
+    check(paired([ask,box([text("intermediate")]),button("Worked for 1m 12s"),marked]).answer == answer,
+          "a bounded final message can follow a Work Mode progress section")
+    check(paired([ask,button("Working"),text("unscoped text"),marked]).answer == nil,"do not merge arbitrary progress and a final answer")
+    check(paired([ask,text("interleaved"),box([text("Answer"),button("Good response")])]).answer == nil,
+          "do not flatten unscoped commentary into a complete answer between two message boxes")
+    check(paired([box([q,button("Edit")]),plain],sawStop:false).answer == answer,
+          "the independent Edit and Copy pair remains valid without Stop")
+    check(paired([ask,button("Show activity"),plain]).answer == nil,"generic Copy cannot certify a piece of tool output")
+    check(paired([ask,marked,marked]).answer == nil,"multiple answers cannot be joined")
+    check(paired([ask,box([text("user message"),button("Edit")])]).answer == nil,"a second editable prompt is not a response")
+    check(paired([ask,box([text("old"),button("Copy message")]),text("other")]).answer == nil,
+          "a control preceding more text is not a completion marker")
+    check(paired([text("You said:"),q,text("ChatGPT said:"),text("Answer."),button("Copy")]).answer == "Answer.",
+          "standalone speaker captions need not use heading roles")
+    check(paired([]).status == .noText,"distinguish a missing transcript from failure to find the submitted text")
+    var recent = DesktopReplyHistory()
+    for _ in 0..<20 {
+        recent.record(.waiting,newTurn:true)
+        for i in 0..<50 { recent.record(i%2 == 0 ? .streaming : .noFinish,newTurn:false) }
+    }
+    check(recent.turns.count == 4 && recent.turns.allSatisfy { $0.count == 12 && $0.first == .waiting && $0.last == .noFinish },
+          "the status history stays bounded even when the reader oscillates")
+
+    let oldBubble = ChatFixture("AXGroup",label:"You said: "+question,children:[])
+    let previous = ChatScan.inspect([oldBubble],page:page,route:"test",before:nil,prompt:nil,deadline:Date().addingTimeInterval(2))
+    let replay = ChatScan.inspect([button("Good response"),heading("ChatGPT said: old answer"),oldBubble],page:page,
+                                  route:"test",before:previous.baseline,prompt:question,deadline:Date().addingTimeInterval(2))
+    check(oldBubble.reads == 0 && replay.answer == nil,"an already visible label-only bubble is not a fresh submission")
+
+    for app in [Policy.codexID,Policy.claudeID] {
+        let name = Policy.defaults[app]!
+        let path = root.appendingPathComponent("rendered-"+app)
+        let r = Recorder(options:Options(["--show"]),base:path,simulated:true)
+        r.appear()
+        r.simulateAccess(true,screen:true)
+        r.policy.apps = [app:name]
+        r.policy.docs = false; r.policy.slackWeb = false; r.policy.tools = []
+        r.policy.agentReplies = true
+        check(!r.policy.readChatGPT,"local transcript consent alone cannot authorize visible ChatGPT chats")
+        r.policy.visibleChatGPT = true
+        if app == Policy.codexID { try render(r,"desktop-opt-in") }
+        r.confirmSetup()
+        let key = FieldID(pid:810,field:editor,context:app,composer:place)
+        func field(_ value: String) { r.observe(.field(key,name,snap(value),true)) }
+        func send(_ prompt: String, baseline: Bool = true) {
+            field("")
+            if baseline { r.acceptDesktopSample(start,key:key,expected:nil,now:Date()) }
+            var typed = ""
+            for character in prompt { typed.append(character); field(typed) }
+            field("")
+        }
+        send(question+" ")
+        let id = r.entries.first!.id
+        let sample = app == Policy.codexID ? result : capture(claude)
+        let t = Date()
+        func read(_ x: DesktopReplySample,_ after: Double, for prompt: UUID) {
+            r.acceptDesktopSample(x,key:key,expected:prompt,now:t.addingTimeInterval(after))
+        }
+        let prefix = DesktopReplySample(.checking,user:sample.user,answer:"partial",route:"test")
+        read(prefix,0,for:id); read(sample,1.4,for:id); read(sample,2,for:id)
+        check(!r.entries.contains(where:{ $0.method.isReply }),"\(name) streaming fragments stay provisional")
+        read(sample,3,for:id); read(sample,5,for:id)
+        let saved = r.entries.filter { $0.method.isReply }
+        check(saved.count == 1 && saved.first?.text == answer && saved.first?.replyTo == id &&
+              saved.first?.method == .visibleResponse,"\(name) keeps one stable linked answer with no transcript")
+        check(r.lastDesktopNote?.contains("saved") == true,"\(name) shows the result")
+        let log = path.appendingPathComponent("Projects/"+r.project!.id.uuidString+"/Last"+(app == Policy.codexID ? "ChatGPT" : "Claude")+"Reply.json")
+        try check(String(decoding:Data(contentsOf:log),as:UTF8.self) == "\"saved\"","diagnostic contains only a status code")
+        r.setIncluded(id,false)
+        check(r.exportRecords.isEmpty,"visible answers stay out when the prompt is excluded")
+        r.setIncluded(id,true)
+        // A later direct session signal must upgrade the existing row,
+        // retaining the participant's exclusion instead of exporting twice.
+        if app == Policy.codexID, let earlier = saved.first {
+            r.setIncluded(earlier.id,false)
+            let sessions = path.appendingPathComponent("sessions")
+            try Vault.makePrivate(sessions)
+            let file = sessions.appendingPathComponent("rollout-confirm.jsonl")
+            let stamp = Date().addingTimeInterval(0.1)
+            try append(row(["type":"session_meta","payload":["source":"desktop","id":UUID().uuidString]]),to:file)
+            try append(event(question,at:stamp),to:file)
+            try append(row(["type":"event_msg","timestamp":Date.ISO8601FormatStyle(includingFractionalSeconds:true).format(stamp.addingTimeInterval(0.1)),
+                            "payload":["type":"agent_message","phase":"final_answer","message":answer]]),to:file)
+            r.pollHistories(drain:true)
+            let confirmed = r.entries.filter { $0.method.isReply }
+            check(confirmed.count == 1 && confirmed.first?.method == .response && confirmed.first?.id == earlier.id &&
+                  confirmed.first?.replyTo == id && r.exportRecords.count == 1,"late desktop transcript upgrades one answer and preserves review")
+            r.setIncluded(earlier.id,true)
+        }
+        if app == Policy.codexID {
+            let original = "and it should work after this right? why wouldn't the original check be sufficient?"
+            let visible = ["Yes! Both settings are enabled now, and I can see Write detected Response in progress for your latest prompt.",
+                           "The original checkbox covered local agent transcripts. This particular ChatGPT conversation doesn't appear in those transcripts, so it needs the desktop reader. I agree that distinction was unnecessarily confusing.",
+                           "I've consolidated both into one selector in build 29. You're still running build 28, which should already work with both options enabled.",
+                           "Live capture test — the silver kite landed beside a yellow bicycle. 🪁",
+                           "Let's see if this entire response appears as one saved reply. Keep this chat focused for five seconds after I finish."]
+            send(original+" ")
+            let testID = r.entries.first!.id
+            let userBubble = box([text(original),box([button("Copy")])])
+            let assistantBubble = box(visible.map { ChatFixture("AXParagraph",children:[text($0)]) }+[button("Copy")])
+            func renderTest(_ nodes: [ChatFixture], _ stopped: Bool) -> DesktopReplySample {
+                ChatScan.inspect([box([prior,userBubble]+nodes)],page:page,route:"test",before:start.baseline,
+                                 prompt:original+" ",deadline:Date().addingTimeInterval(2),sawStop:stopped)
+            }
+            let generating = renderTest([button("Stop generating")],false)
+            read(generating,6,for:testID)
+            let final = renderTest([assistantBubble],generating.stopControl)
+            read(final,7,for:testID); read(final,9,for:testID)
+            let matches = r.reviewRecords.filter { $0.first.replyTo == testID }
+            check(matches.count == 1 && matches.first?.first.text == visible.joined(separator:"\n\n"),
+                  "the five-paragraph kite reply appears exactly once in review for a simulated unlabeled layout")
+            r.remove(testID)
+        }
+        send(question,baseline:false)
+        check(r.lastDesktopNote?.contains(app == Policy.codexID ? "new turn" : "baseline") == true,
+              "only Work can start a watch without a transcript")
+        send(question)
+        let next = r.entries.first!.id
+        read(sample,6,for:next)
+        r.pause(); r.start(); field("")
+        read(sample,8,for:next); read(sample,10,for:next)
+        check(r.entries.filter { $0.method.isReply }.count == 1,"pause invalidates delayed reads for \(name)")
+        send(question)
+        let focusID = r.entries.first!.id
+        read(sample,11,for:focusID)
+        r.changeFocus()
+        read(sample,13,for:focusID)
+        field("")
+        read(sample,14,for:focusID)
+        check(!r.entries.contains { $0.replyTo == focusID },"focus return must reestablish a stable answer")
+        read(sample,16,for:focusID)
+        check(r.entries.filter { $0.replyTo == focusID }.count == 1,"return to the same conversation can finish a match")
+        r.remove(focusID)
+        send(question)
+        let gapID = r.entries.first!.id
+        read(DesktopReplySample(.streaming,route:"test"),20,for:gapID)
+        read(sample,21,for:gapID)
+        r.observe(.unavailable(key.pid,"briefly absent"),now:t.addingTimeInterval(24))
+        check(r.lastDesktopNote?.contains("regain focus") == true,"an empty composer gap suspends a pending turn")
+        read(sample,25,for:gapID)
+        field("")
+        read(sample,26,for:gapID)
+        check(!r.entries.contains { $0.replyTo == gapID },"a missing composer invalidates the provisional answer")
+        read(sample,28,for:gapID)
+        check(r.entries.filter { $0.replyTo == gapID }.count == 1,"a reverified editor can recover after a temporary accessibility gap")
+        r.remove(gapID)
+        if app == Policy.codexID {
+            send("New review-only question")
+            let target = r.entries.first!
+            let recovered = "A demonstration with two paragraphs.\n\nA blue boat. ⛵"
+            check(r.attachReviewReply(" ",to:target) != nil,"blank review answer refused")
+            check(r.attachReviewReply("token=example",to:target) != nil,"sensitive review answer refused")
+            r.setIncluded(target.id,false)
+            check(r.attachReviewReply(recovered,to:target) != nil,"excluded prompt unavailable")
+            r.setIncluded(target.id,true)
+            r.reviewing = true
+            try render(r,"missing-chat-reply")
+            check(r.attachReviewReply(recovered,to:target) == nil,"manual reply saved")
+            try render(r,"reviewed-chat-reply")
+            r.reviewing = false
+            let linked = r.reviewRecords.filter { $0.first.replyTo == target.id }
+            check(linked.count == 1 && linked.first?.first.text == recovered &&
+                  linked.first?.first.userAttached == true,"manual reply keeps exact text and provenance")
+            let manual = try JSONSerialization.jsonObject(with:JSONEncoder().encode(linked[0])) as! [String:Any]
+            check(manual["method"] as? String == "user_attached_reply" && manual["role"] as? String == "assistant" &&
+                  manual["replyTo"] as? String == target.id.uuidString && manual["text"] as? String == recovered,
+                  "manual entries are never counted as automatic in exported data")
+            check(r.attachReviewReply(recovered,to:target) != nil,"manual duplicate refused")
+            r.remove(target.id)
+            check(!r.entries.contains { $0.replyTo == target.id },"deleting a prompt deletes its manual reply")
+        }
+        send(question)
+        let missID = r.entries.first!.id
+        read(DesktopReplySample(.streaming,route:"test"),29,for:missID)
+        read(DesktopReplySample(.noFinish,route:"test"),30,for:missID)
+        send(question)
+        let trail = log.deletingLastPathComponent().appendingPathComponent("Recent"+(app == Policy.codexID ? "ChatGPT" : "Claude")+"Replies.json")
+        let recentTurns = DesktopReplyHistory.read(trail).turns
+        check(recentTurns.suffix(2) == [[.waiting,.streaming,.noFinish],[.waiting]],"a new prompt preserves the prior failure")
+        let payload = String(decoding:try Data(contentsOf:trail),as:UTF8.self)
+        check(!payload.contains(question) && !payload.contains(missID.uuidString) && !payload.contains(answer),
+              "outcomes contain only codes, no content or identifiers")
+        r.configure()
+        r.policy.agentReplies = nil
+        r.confirmSetup()
+        check(!r.policy.readChatGPT && r.policy.visibleChatGPT == nil,"opt-out clears desktop reply consent")
+        send(question)
+        let offID = r.entries.first!.id
+        read(sample,17,for:offID); read(sample,19,for:offID)
+        check(!r.entries.contains { $0.replyTo == offID },"a desktop sample is ignored after opt-out")
+        let destination = root.appendingPathComponent("answer-"+app+".jsonl")
+        check(r.finishExport(to:destination),"visible chat export")
+        let rows = try Data(contentsOf:destination).split(separator:10).map { try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any] }
+        let reply = rows.first { $0["role"] as? String == "assistant" }
+        check(reply?["replyTo"] as? String == id.uuidString && reply?["text"] as? String == answer &&
+              rows.contains(where:{ $0["id"] as? String == id.uuidString && $0["role"] as? String == "user" }),
+              "\(name) visible answer and prompt survive JSONL export")
+        print("   \(name) desktop visible fixture • \(saved.first?.text == answer ? answer.count : 0)/\(answer.count) exact characters")
+    }
+}
+
+@MainActor private func agentReplies(_ root: URL) throws {
+    step("Opt-in agent replies, source boundaries, pause, deduplication and JSONL links")
+    let base = root.appendingPathComponent("replies")
+    let codex = base.appendingPathComponent("sessions/2026/12/29")
+    let claude = base.appendingPathComponent("projects/-demo")
+    try Vault.makePrivate(codex)
+    try Vault.makePrivate(claude)
+    let a = UUID(), b = UUID(), c = UUID(), d = UUID()
+    let one = codex.appendingPathComponent("rollout-a.jsonl")
+    let two = codex.appendingPathComponent("rollout-b.jsonl")
+    let app = codex.appendingPathComponent("rollout-app.jsonl")
+    let cc = claude.appendingPathComponent(c.uuidString+".jsonl")
+    let ccApp = claude.appendingPathComponent(d.uuidString+".jsonl")
+    let history = base.appendingPathComponent(".codex.jsonl")
+    let claudeHistory = base.appendingPathComponent(".claude.jsonl")
+    var now = Date().addingTimeInterval(0.25)
+    var stamp: String { Date.ISO8601FormatStyle(includingFractionalSeconds:true).format(now.addingTimeInterval(0.1)) }
+    func header(_ id: UUID, _ source: String = "cli") throws -> Data {
+        try row(["type":"session_meta","payload":["source":source,"id":id.uuidString,"cwd":"/private/path"]])
+    }
+    func codexRow(_ payload: [String:Any], _ type: String = "event_msg") throws -> Data {
+        try row(["timestamp":stamp,"type":type,"payload":payload])
+    }
+    func answer(_ text: String) throws -> Data {
+        try codexRow(["type":"agent_message","phase":"final_answer","message":text])
+    }
+    func message(_ session: UUID, _ role: String, _ content: Any, reason: String? = nil,
+                 origin: String? = "cli", side: Bool = false) throws -> Data {
+        var body: [String:Any] = ["role":role,"content":content]
+        body["stop_reason"] = reason
+        var line: [String:Any] = ["timestamp":stamp,"type":role,"sessionId":session.uuidString,
+                                  "isSidechain":side,"message":body,"uuid":UUID().uuidString]
+        line["entrypoint"] = origin
+        return try row(line)
+    }
+    func codeText(_ s: String) -> [[String:String]] { [["type":"text","text":s]] }
+    // Exercise the same-millisecond case using one shared serialized clock.
+    let since = now.addingTimeInterval(-1)
+    var cli = Policy()
+    cli.agentReplies = true; cli.apps.removeAll()
+    var desktopOnly = Policy()
+    desktopOnly.agentReplies = true; desktopOnly.tools.removeAll()
+    var turn = AgentTurn()
+    func parse(_ data: Data, _ policy: Policy, _ channel: CodexChannel? = nil) -> StreamMessage? {
+        turn.consume(data,tool:channel == nil ? .claude : .codex,channel:channel,policy:policy,since:since,now:now)
+    }
+    let same = try codexRow(["type":"user_message","message":"Same tick"])
+    try check(parse(same,cli,.terminal) != nil && parse(answer("same tick answer"),cli,.terminal)?.entry.text == "same tick answer",
+              "same timestamp events use file order")
+    check(parse(same,cli,.desktop) == nil && parse(same,desktopOnly,.terminal) == nil,"Codex source boundaries")
+    try check(parse(message(c,"user","wrong app",origin:"desktop"),cli) == nil &&
+              parse(message(c,"user","wrong cli"),desktopOnly) == nil,"Claude source boundaries")
+    try check(parse(message(c,"user","allowed"),cli) != nil &&
+              parse(message(d,"assistant",codeText("other session"),reason:"end_turn"),cli) == nil,
+              "a different thread cannot supply a reply")
+    turn = AgentTurn()
+    _ = try parse(message(c,"user","another question"),cli)
+    try check(parse(row(["type":"assistant","timestamp":stamp,"isSynthetic":true,"sessionId":c.uuidString,
+                         "message":["role":"assistant","content":codeText("client notice"),"stop_reason":"end_turn"]]),cli) == nil,
+              "synthetic Claude messages cannot be presented as model answers")
+    turn = AgentTurn()
+    _ = try parse(codexRow(["type":"task_started","turn_id":"t1"]),cli,.terminal)
+    _ = parse(same,cli,.terminal)
+    try check(parse(codexRow(["type":"task_complete","turn_id":"t2","last_agent_message":"wrong turn"]),cli,.terminal) == nil,
+              "mismatched Codex turn boundaries drop the pair")
+    try check(parse(event("old",at:since.addingTimeInterval(-10)),cli,.terminal) == nil &&
+              parse(answer("too old"),cli,.terminal) == nil,"newly discovered historical files cannot introduce pre-consent pairs")
+    _ = parse(same,cli,.terminal)
+    _ = try parse(codexRow(["type":"agent_message","message":"older client"]),cli,.terminal)
+    try check(parse(codexRow(["type":"task_complete"]),cli,.terminal)?.entry.text == "older client",
+              "a legacy message waits for completion")
+
+    _ = parse(same,cli,.terminal)
+    _ = try parse(codexRow(["type":"agent_message","message":"working on this"]),cli,.terminal)
+    _ = try parse(codexRow(["type":"function_call","arguments":"excluded"],"response_item"),cli,.terminal)
+    try check(parse(codexRow(["type":"task_complete"]),cli,.terminal) == nil,
+              "Codex CLI cannot export a progress message left over from before tool work")
+    _ = parse(same,cli,.terminal)
+    _ = try parse(codexRow(["type":"agent_message","phase":"commentary","message":"checking"]),cli,.terminal)
+    try check(parse(codexRow(["type":"turn_complete","last_agent_message":"Ready"]),cli,.terminal)?.entry.text == "Ready",
+              "Codex CLI picks the explicit last answer")
+    func ccPart(_ id: String, _ content: Any, _ stop: String? = nil) throws -> Data {
+        var msg: [String:Any] = ["id":id,"role":"assistant","content":content]
+        msg["stop_reason"] = stop
+        return try row(["type":"assistant","sessionId":c.uuidString,"timestamp":stamp,"message":msg])
+    }
+    turn = AgentTurn()
+    _ = try parse(message(c,"user","Please explain."),cli)
+    _ = try parse(ccPart("m1",codeText("First")),cli)
+    _ = try parse(ccPart("m1",codeText("Second")),cli)
+    try check(parse(ccPart("m1",[],"end_turn"),cli)?.entry.text == "First\nSecond",
+              "Claude Code joins blocks for one ID with an empty stop record")
+    _ = try parse(message(c,"user","Try again."),cli)
+    _ = try parse(ccPart("m2",codeText("Start")),cli)
+    try check(parse(ccPart("m2","Start here.","end_turn"),cli)?.entry.text == "Start here.",
+              "Claude Code cumulative update does not duplicate a prefix")
+    _ = try parse(message(c,"user","One more."),cli)
+    _ = try parse(ccPart("m3",codeText("discard unfinished")),cli)
+    _ = try parse(ccPart("m4",codeText("Last")),cli)
+    try check(parse(row(["type":"system","sessionId":c.uuidString,"subtype":"turn_duration",
+                         "timestamp":stamp,"isMeta":true]),cli)?.entry.text == "Last",
+              "an explicit Claude Code turn end can complete only the latest message")
+    _ = try parse(message(c,"user","Interrupted."),cli)
+    _ = try parse(ccPart("m5",codeText("incomplete"),"max_tokens"),cli)
+    try check(parse(ccPart("m5","residue","end_turn"),cli) == nil,"incomplete turns cannot create an answer")
+
+    let page = AXUIElementCreateApplication(105), oldUser = AXUIElementCreateApplication(106)
+    let newUser = AXUIElementCreateApplication(107)
+    let cleared = Entry(id:UUID(),source:"Claude",method:.field,startedAt:now,updatedAt:now,
+                        fragments:["Blue sky?"],edit:EditSummary(basis:.draft,revisions:9,end:.cleared))
+    let bubble = ComposerLocation(window:page,role:"AXTextArea",identifier:"chat",bounds:nil)
+    let key = FieldID(pid:99,field:AXUIElementCreateApplication(99),context:Policy.claudeID,composer:bubble)
+    let baseChat = ChatBaseline(page:page,route:nil,tail:[oldUser])
+    func screen(_ user: AXUIElement, _ reply: String, _ prompt: String = "Blue sky?", complete: Bool = true,
+                other: Bool = false) -> DesktopReplySample {
+        if other { return DesktopReplySample(.changed) }
+        if !complete { return DesktopReplySample(.streaming) }
+        if prompt != cleared.text { return DesktopReplySample(.noPrompt) }
+        return DesktopReplySample(.checking,user:user,answer:reply)
+    }
+    var watch = DesktopReplyWatch(key:key,before:baseChat,prompt:cleared,at:now)!
+    let rebuilt = FieldID(pid:99,field:AXUIElementCreateApplication(110),context:Policy.claudeID,composer:bubble)
+    check(!watch.resume(in:rebuilt),"an unknown conversation cannot rebind to another field")
+    let located = ChatBaseline(page:page,route:"thread",tail:[oldUser])
+    var pending = DesktopReplyWatch(key:key,before:located,prompt:cleared,at:now)!
+    let stop = ChatScan.inspect([ChatFixture("AXButton",label:"Stop generating")],page:page,route:"thread",
+                                before:located,prompt:cleared.text,deadline:Date().addingTimeInterval(1))
+    check(pending.observe(stop,at:now) == nil && pending.sawStop && pending.status == .streaming,
+          "a stop control within the transcript carries its route")
+    let first = DesktopReplySample(.checking,user:newUser,answer:"Sunlight.",route:"thread")
+    let redraw = DesktopReplySample(.checking,user:rebuilt.field,answer:"Sunlight.",route:"thread")
+    check(pending.observe(first,at:now) == nil && pending.resume(in:rebuilt) && pending.key == rebuilt,
+          "a rebuilt editor can resume only under a known route in the same window")
+    check(pending.observe(first,at:now.addingTimeInterval(2)) == nil &&
+          pending.observe(redraw,at:now.addingTimeInterval(4)) == nil &&
+          pending.observe(redraw,at:now.addingTimeInterval(6))?.text == "Sunlight.",
+          "replacing an editor or bubble restarts the answer stability check")
+    var mismatch = DesktopReplyWatch(key:key,before:located,prompt:cleared,at:now)!
+    let other = DesktopReplySample(.checking,user:newUser,answer:"Sunlight.",route:"different")
+    check(mismatch.resume(in:rebuilt) && mismatch.observe(other,at:now) == nil && mismatch.status == .changed,
+          "replacing the editor must never move the match into a new conversation")
+    let invalid = [screen(oldUser,"Old answer"),screen(newUser,"Other","Different"),screen(newUser,"Busy",complete:false),
+                   screen(newUser,"Unrelated",other:true),screen(newUser,"Cut…"),screen(newUser,"token=private")]
+    for (i,sample) in invalid.enumerated() {
+        var watch = DesktopReplyWatch(key:key,before:baseChat,prompt:cleared,at:now)!
+        check(watch.observe(sample,at:now) == nil && watch.observe(sample,at:now.addingTimeInterval(2)) == nil,
+              "skip unsafe visible match \(i)")
+    }
+    let full = screen(newUser,"Sunlight scatters.")
+    check(watch.observe(screen(newUser,"Sunlight"),at:now) == nil &&
+          watch.observe(full,at:now.addingTimeInterval(2)) == nil,"a changing visible answer cannot be saved")
+    let visible = watch.observe(full,at:now.addingTimeInterval(4))
+    check(visible?.replyTo == cleared.id && visible?.method == .visibleResponse &&
+          watch.observe(full,at:now.addingTimeInterval(6)) == nil,"one stable answer for the newly submitted draft")
+    if let visible {
+        let grouped = WritingRecord.group([visible,cleared])
+        check(grouped.first?.quality.flags == [.visibleReply] && grouped.first?.quality.tier == .review,
+              "visible text is distinguishable from session evidence")
+        check(WritingRecord.group([visible]).isEmpty && WritingRecord.group([visible,cleared],excluding:[cleared.id]).isEmpty,
+              "orphaned answers never reach export")
+        check(WritingRecord.group([visible,cleared],excluding:[visible.id]).map(\.id) == [cleared.id],
+              "a participant can omit just the answer")
+    }
+    check(!watch.active(at:now.addingTimeInterval(601)),"visible matches expire")
+
+    try append(header(a),to:one)
+    try append(event("before consent",at:now),to:one)
+    try append(header(b),to:two)
+    try append(header(UUID(),"desktop"),to:app)
+    try append(message(c,"user","old question"),to:cc)
+    try append(Data(),to:history)
+    try append(Data(),to:claudeHistory)
+    let r = Recorder(options:Options(["--show"]),base:base,simulated:true)
+    r.appear()
+    r.simulateAccess(true,screen:true)
+    check(!r.policy.collectReplies && !Options(["--prompts-only"]).policy.collectReplies &&
+          !TestSource.claude.policy.collectReplies,"default, tests and prompts-only are off")
+    r.confirmSetup()
+    now = Date().addingTimeInterval(0.05)
+    try append(event("just a prompt",at:now),to:app)
+    try append(answer("off response"),to:app)
+    try append(message(c,"assistant",codeText("off response"),reason:"end_turn"),to:cc)
+    r.pollHistories(drain:true)
+    check(r.entries.map(\.text) == ["just a prompt"],"without opt-in only the existing prompt paths run")
+    r.configure()
+    r.policy.agentReplies = true
+    r.cancelSetup()
+    check(r.live && !r.policy.collectReplies,"cancelling setup restores the previous policy")
+    r.configure()
+    r.policy.agentReplies = true
+    try render(r,"agent-setup")
+    r.confirmSetup()
+    // Rendering the setup window can take longer than the initial clock
+    // offset. Post-consent events must be dated after the recorder starts.
+    now = Date().addingTimeInterval(0.05)
+    check(r.live && r.project?.policy.collectReplies == true,"the choice belongs to this project")
+    try append(answer("old answer"),to:one)
+    try append(message(c,"assistant",codeText("old answer"),reason:"end_turn"),to:cc)
+    try append(codexRow(["type":"task_complete","last_agent_message":"from before"]),to:app)
+    r.pollHistories(drain:true)
+    check(r.entries.count == 1,"replies to pre-consent prompts are ignored")
+
+    // Reverse the response order across two sessions with identical prompts.
+    let question = "Count the kites."
+    for id in [a,b] {
+        try append(row(["ts":Int(now.timeIntervalSince1970),"text":question,"session_id":id.uuidString]),to:history)
+    }
+    r.pollHistories(drain:true)
+    let ids = Array(r.entries.filter { $0.text == question }.map(\.id).reversed())
+    check(ids.count == 2,"intentional equal prompts are preserved")
+    try append(event(question,at:now),to:one)
+    try append(event(question,at:now),to:two)
+    try append(codexRow(["type":"agent_message","phase":"commentary","message":"private progress"]),to:two)
+    try append(codexRow(["type":"reasoning","text":"private reasoning"],"response_item"),to:two)
+    try append(codexRow(["type":"function_call_output","output":"private output"],"response_item"),to:two)
+    let split = try answer("Two kites.")
+    try append(split.prefix(14),to:two)
+    r.pollHistories(drain:true)
+    check(r.entries.count == 3,"history and session prompts deduplicate, partial lines stay pending")
+    try append(split.dropFirst(14),to:two)
+    try append(codexRow(["type":"task_complete","last_agent_message":"Two kites."]),to:two)
+    r.pollHistories(drain:true)
+    try append(codexRow(["type":"message","role":"assistant","phase":"final_answer",
+                         "content":[["type":"output_text","text":"One kite."],["type":"reasoning","text":"private"]]],"response_item"),to:one)
+    r.pollHistories(drain:true)
+    check(ids.count == 2 && r.entries.first(where:{$0.text == "One kite."})?.replyTo == ids[0] &&
+          r.entries.first(where:{$0.text == "Two kites."})?.replyTo == ids[1],"each reply points to its own terminal's prompt")
+    check(r.entries.filter { $0.method.isReply }.count == 2,"duplicate delivery formats do not duplicate replies")
+    let desktop = "Summarize this."
+    let codexKey = FieldID(pid:99,field:key.field,context:Policy.codexID,composer:bubble)
+    for value in ["",desktop,""] { r.observe(.field(codexKey,Policy.chatName,snap(value),true)) }
+    let draft = r.entries.first { $0.text == desktop }!.id
+    try append(event(desktop,at:now),to:app)
+    try append(codexRow(["type":"task_complete","last_agent_message":"Desktop summary."]),to:app)
+    r.pollHistories(drain:true)
+    check(r.entries.filter { $0.text == desktop }.count == 1 &&
+          r.entries.first(where:{ $0.text == "Desktop summary." })?.replyTo == draft,"draft promotion preserves the desktop response link")
+
+    try append(row(["timestamp":now.timeIntervalSince1970*1000,"display":"Explain it.","sessionId":c.uuidString]),to:claudeHistory)
+    try append(message(c,"user","Explain it.",origin:nil),to:cc)
+    try append(message(c,"assistant",[["type":"tool_use","text":"private"]],reason:"tool_use"),to:cc)
+    try append(message(c,"user",[["type":"tool_result","content":"private"]]),to:cc)
+    try append(message(c,"assistant",codeText("private subagent"),reason:"end_turn",side:true),to:cc)
+    try append(message(c,"assistant",[["type":"thinking","thinking":"private reasoning"],
+                       ["type":"text","text":"Answer 🪁"],["type":"text","text":"Second paragraph"]],reason:"end_turn"),to:cc)
+    try append(message(d,"user","Desktop code",origin:"claude-desktop"),to:ccApp)
+    try append(message(d,"assistant",codeText("Desktop code answer"),reason:"end_turn",origin:"claude-desktop"),to:ccApp)
+    let sub = claude.appendingPathComponent(c.uuidString+"/subagents")
+    try Vault.makePrivate(sub)
+    let subfile = sub.appendingPathComponent(UUID().uuidString+".jsonl")
+    try append(message(c,"user","private subagent"),to:subfile)
+    try append(message(c,"assistant",codeText("private answer"),reason:"end_turn"),to:subfile)
+    r.pollHistories(drain:true)
+    let ccPrompt = r.entries.first { $0.text == "Explain it." }
+    check(ccPrompt != nil && r.entries.filter { $0.text == "Explain it." }.count == 1 &&
+          r.entries.first(where:{ $0.text == "Answer 🪁\nSecond paragraph" })?.replyTo == ccPrompt?.id,
+          "Claude Code history and final answer linked through tool calls")
+    check(r.entries.first(where:{$0.text == "Desktop code answer"})?.source == "Claude","local Desktop Code transcript")
+    try append(message(c,"user","Late history",origin:nil),to:cc)
+    try append(message(c,"assistant",codeText("Early answer"),reason:"end_turn"),to:cc)
+    r.pollHistories(drain:true)
+    check(!r.entries.contains { $0.text == "Late history" || $0.text == "Early answer" },
+          "an unclassified transcript is held until confirmed")
+    try append(row(["timestamp":now.timeIntervalSince1970*1000,"display":"Late history","sessionId":c.uuidString]),to:claudeHistory)
+    r.pollHistories(drain:true)
+    let late = r.entries.first { $0.text == "Late history" }
+    check(late != nil && r.entries.first(where:{ $0.text == "Early answer" })?.replyTo == late?.id,
+          "a later matching history record releases the linked answer")
+    if let id = r.entries.first(where:{ $0.text == "Early answer" })?.id { r.setIncluded(id,false) }
+    check(r.included.contains { $0.text == "Late history" } && !r.included.contains { $0.text == "Early answer" },
+          "answer-only exclusion keeps the prompt")
+    try append(event("No answer",at:now),to:one)
+    try append(codexRow(["type":"turn_aborted"]),to:one)
+    try append(answer("private aborted"),to:one)
+    try append(event("Another question",at:now),to:two)
+    try append(event("<system>private",at:now),to:two)
+    try append(answer("private system response"),to:two)
+    try append(event("Keep safe",at:now),to:app)
+    try append(answer("token=private"),to:app)
+    r.pollHistories(drain:true)
+    check(!r.entries.contains(where:{$0.text.contains("private")}),"no reasoning, secrets, sidechains, aborts or synthetic context")
+    try append(event("Waiting",at:now),to:one)
+    r.pause()
+    try append(answer("paused"),to:one)
+    r.start()
+    try append(answer("orphan after resume"),to:one)
+    r.pollHistories(drain:true)
+    check(!r.entries.contains { $0.text == "paused" || $0.text == "orphan after resume" },"pause erases turn links")
+    if ids.count == 2 {
+        r.setIncluded(ids[0],false)
+        check(!r.included.contains { $0.text == "One kite." } && !r.exportRecords.contains { $0.preview == "One kite." },
+              "excluding the prompt also excludes its answer")
+        r.setIncluded(ids[0],true)
+        check(r.included.contains { $0.text == "One kite." },"restoring the prompt restores an eligible reply")
+        r.remove(ids[1])
+        check(!r.entries.contains { $0.text == "Two kites." },"deleting a prompt also deletes its linked reply")
+    }
+    r.pause()
+    let another = Recorder(options:Options(["--show"]),base:base,simulated:true)
+    another.appear()
+    another.reviewing = true
+    try render(another,"agent-review")
+    another.reviewing = false
+    check(another.policy.collectReplies && !another.live && another.entries.contains { $0.replyTo == draft },
+          "relaunch preserves the choice and stored links, not in-flight matches")
+    another.configure(); another.policy.agentReplies = nil
+    another.simulateAccess(true,screen:true); another.confirmSetup()
+    now = Date().addingTimeInterval(0.05)
+    try append(event("off again"),to:app)
+    try append(answer("after opt out"),to:app)
+    another.pollHistories(drain:true)
+    check(another.entries.contains { $0.text == "off again" } && !another.entries.contains { $0.text == "after opt out" },"opt-out returns to prompts only")
+    let destination = base.appendingPathComponent("..").appendingPathComponent("pairs.jsonl").standardizedFileURL
+    check(another.finishExport(to:destination),"paired export")
+    let raw = try Data(contentsOf:destination)
+    let exported = try raw.split(separator:10).map { try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any] }
+    let replies = exported.filter { $0["role"] as? String == "assistant" }
+    check(replies.count == 4 && replies.allSatisfy { answer in
+        answer["kind"] as? String == "agent_response" && answer["submissionConfirmed"] as? Bool == false &&
+            exported.contains { p in p["id"] as? String == answer["replyTo"] as? String && p["role"] as? String == "user" }
+    },"every exported assistant row has an explicit non-human role and resolvable prompt link")
+    let encoded = String(decoding:raw,as:UTF8.self)
+    check(![a,b,c,d].contains { encoded.contains($0.uuidString) } && !encoded.contains("private") &&
+          !encoded.contains("sessionId"),"provider metadata and filtered content never enter JSONL")
+    another.configure()
+    check(!another.policy.collectReplies,"new projects ask again")
+}
+
 @main struct Checks {
     @MainActor static func main() async throws {
         umask(0o077)
+        if CommandLine.arguments.dropFirst().first == "--reply-layout" {
+            guard CommandLine.arguments.count == 3 else { print("Usage: ./test.sh --reply-layout ChatGPTReplyLayout.json"); exit(2) }
+            let url = URL(fileURLWithPath:CommandLine.arguments[2])
+            let info = try url.resourceValues(forKeys:[.fileSizeKey,.isRegularFileKey,.isSymbolicLinkKey])
+            guard info.isRegularFile == true, info.isSymbolicLink == false, (info.fileSize ?? .max) <= 32768,
+                  let facts = try? JSONDecoder().decode([String].self,from:Data(contentsOf:url)),
+                  let sample = ChatScan.replayLayout(facts) else {
+                print("No complete build 37 matcher trace in this layout."); exit(2)
+            }
+            print("Replayed structural match · \(sample.status.rawValue) · whole prompt \(sample.wholeUserBubble) · answer \(sample.answer != nil)")
+            return
+        }
         let root = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("build/test-\(UUID().uuidString)")
         try Vault.makePrivate(root)
         defer { try? FileManager.default.removeItem(at:root) }
         fields(); policies()
+        try await speechChecks(root)
+        try await localWhisperCheck(root)
+        nativeSuggestions()
+        localParagraphs()
         try logs(root)
+        try agentReplies(root)
+        try typedDesktopTurns(root)
+        try typedCLITurns(root)
+        try codexHookReplies(root)
+        try workConversation(root)
+        openCLIStyleList()
+        try completedWorkReply(root)
+        try liveChatUpdates(root)
+        try backgroundWorkReplies(root)
+        try earlierChatHistory(root)
+        try numberedClaudeReplies(root)
+        try replySettings(root)
+        chatLayouts()
+        exerciseReplySurface()
+        try adjacentChatReplies(root)
+        try desktopResponses(root)
         do { try docs() } catch { print("Vision error: \(error)"); failures += 1 }
         try workflow(root)
         try projectCycle(root)
@@ -3027,6 +4058,7 @@ private func noisyParagraphs() {
         try interiorChatEdits(root)
         try returningChatEdits(root)
         try multilineSlack(root)
+        try delayedBatchEdits(root)
         exportQuality()
         try composerCorrections(root)
         try delayedDocs(root)
@@ -3047,4 +4079,1646 @@ private func noisyParagraphs() {
         print("\(count) assertions, \(failures) failures")
         if failures > 0 { try? FileManager.default.removeItem(at:root); exit(1) }
     }
+}
+
+// All nodes and messages in this file are generated. The common tests run
+// against both the standalone macOS smoke test and DiffData Write itself.
+private final class ReplyFixture: DDVisibleNode {
+    static var sequence: pid_t = 54000
+    let identity: AXUIElement
+    var traits: ChatTraits?
+    var chatBounds: CGRect?
+    var pageURL: URL?
+    weak var parentInChat: ReplyFixture?
+    var historyItems: [ReplyFixture]?
+    var childrenInChat: [ReplyFixture]? = [] {
+        didSet { childrenInChat?.forEach { $0.parentInChat = self } }
+    }
+    var visibleItems: [ReplyFixture]? {
+        didSet { visibleItems?.forEach { $0.parentInChat = self } }
+    }
+    var label = ""
+    var raw: String?
+    var ranged: String?
+    var reads = 0
+    func chatLabel() -> String { reads += 1; return label }
+    func chatValue() -> String? { reads += 1; return raw }
+    func rangedText() -> String? { reads += 1; return ranged }
+    init(_ role: String, _ frame: CGRect? = nil, _ text: String? = nil) {
+        Self.sequence += 1
+        identity = AXUIElementCreateApplication(Self.sequence)
+        traits = ChatTraits(role:role)
+        chatBounds = frame
+        raw = text
+    }
+}
+
+private func exerciseReplySurface() {
+    let frame = CGRect(x:50,y:40,width:1200,height:740)
+    let page = ReplyFixture("AXWebArea",frame)
+    let pane = ReplyFixture("AXTable",CGRect(x:350,y:145,width:700,height:480))
+    let input = ReplyFixture("AXTextArea",CGRect(x:400,y:660,width:600,height:60))
+    let old = ReplyFixture("AXStaticText",nil,"Earlier reply")
+    let side = ReplyFixture("AXGroup",CGRect(x:50,y:50,width:260,height:625))
+    side.traits?.subrole = "AXLandmarkNavigation"
+    let hidden = ReplyFixture("AXStaticText",nil,"Sidebar content")
+    side.visibleItems = [hidden]
+    page.visibleItems = [side,pane,input]
+    pane.visibleItems = [old]
+    let deadline = Date().addingTimeInterval(3)
+    typealias Slice = DDVisibleSlice<ReplyFixture>
+    func find(_ hit: (CGPoint) -> ReplyFixture?) -> Slice? {
+        DDReplyLocator.find(editor:input,page:page.identity,frame:frame,deadline:deadline,hit:hit)
+    }
+    precondition(find({ _ in hidden }) == nil, "No sidebar")
+    precondition(find({ _ in input }) == nil, "No composer")
+    precondition(find({ _ in nil }) == nil, "No guess without hit testing")
+    let other = ReplyFixture("AXWebArea",frame)
+    let separate = ReplyFixture("AXScrollArea",pane.chatBounds)
+    other.visibleItems = [separate]
+    precondition(find({ _ in separate }) == nil, "No neighboring page")
+    separate.parentInChat = page
+    precondition(find({ p in p.y < 500 ? pane : separate }) == nil, "No ambiguous pane")
+    precondition(find({ p in p.y > 560 ? pane : nil }) == nil, "One point is insufficient")
+    pane.traits?.protected = true
+    precondition(find({ _ in old }) == nil && old.reads == 0, "No protected pane")
+    pane.traits?.protected = false
+    precondition(DDReplyLocator.find(editor:input,page:page.identity,frame:frame,deadline:.distantPast,hit:{ _ in pane }) == nil)
+    let first = find { p in
+        precondition(p.y < 660 && p.x > 400 && p.x < 1000)
+        return old
+    }!
+    precondition(pane.childrenInChat?.isEmpty == true && first.childrenInChat?.count == 1)
+    precondition(first.traits?.role == "AXList" && old.reads == 0)
+    #if !DD_STANDALONE
+    let before = ChatScan.inspect([first],page:page.identity,route:"one",before:nil,prompt:nil,deadline:deadline).baseline!
+    precondition(old.reads == 0, "The pre-send baseline cannot read old content")
+    #endif
+    let q = ReplyFixture("AXStaticText",nil,"Describe the toy boat")
+    let qh = ReplyFixture("AXHeading",nil,"You said:")
+    let ah = ReplyFixture("AXHeading",nil,"ChatGPT said:")
+    let answer = "A small boat — green, blue and gold. ⛵"
+    let out = ReplyFixture("AXStaticText")
+    out.ranged = answer
+    let done = ReplyFixture("AXButton")
+    done.label = "Good response"
+    let qrow = ReplyFixture("AXRow")
+    qrow.visibleItems = [qh,q]
+    let arow = ReplyFixture("AXRow")
+    arow.visibleItems = [ah,out,done]
+    pane.visibleItems = [old,qrow,arow]
+    let region = find { _ in out }!
+    let rows = region.childrenInChat!
+    precondition(rows.count == 3 && rows[1].traits?.role == "AXListItem")
+    precondition(rows[1].childrenInChat![1].chatValue() == "Describe the toy boat")
+    precondition(rows[2].childrenInChat![1].chatValue() == answer)
+    precondition(rows[2].childrenInChat![2].chatLabel() == "Good response")
+    precondition(hidden.reads == 0 && side.reads == 0 && old.reads == 0)
+    #if !DD_STANDALONE
+    let full = ChatScan.inspect([region],page:page.identity,route:"one",before:before,
+                                prompt:"Describe the toy boat",deadline:deadline)
+    precondition(full.status == .checking && full.answer == answer && old.reads == 0)
+    let wrong = ChatScan.inspect([region],page:page.identity,route:"two",before:before,
+                                 prompt:"Describe the toy boat",deadline:deadline)
+    precondition(wrong.status == .changed && wrong.answer == nil)
+    let blocked = ReplyFixture("AXStaticText",nil,"hidden")
+    blocked.traits?.protected = true
+    arow.visibleItems = [ah,blocked,done]
+    let rejected = ChatScan.inspect([region],page:page.identity,route:"one",before:before,
+                                    prompt:"Describe the toy boat",deadline:deadline)
+    precondition(rejected.answer == nil && blocked.reads == 0)
+    #endif
+    print("Visible-only rows, ranged reply text, page isolation and focus geometry passed")
+}
+
+@MainActor private func adjacentChatReplies(_ root: URL) throws {
+    step("Delayed message pane, no point hits, late first letter, real save and linked export")
+    let path = root.appendingPathComponent("late-chat")
+    let r = Recorder(options:Options(["--show"]),base:path,simulated:true)
+    r.appear()
+    r.simulateAccess(true,screen:true)
+    r.policy.apps = [Policy.codexID:Policy.chatName]
+    r.policy.docs = false; r.policy.slackWeb = false; r.policy.tools = []
+    r.policy.replyScope = .withChatGPT
+    r.confirmSetup()
+    let frame = CGRect(x:40,y:20,width:1300,height:800)
+    let window = AXUIElementCreateApplication(701)
+    let page = ReplyFixture("AXWebArea",frame)
+    page.pageURL = URL(string:"https://chatgpt.com/c/sample")
+    let editor = ReplyFixture("AXTextArea",CGRect(x:380,y:630,width:640,height:43))
+    let place = ComposerLocation(window:window,role:"AXTextArea",identifier:"composer",bounds:editor.chatBounds)
+    let key = FieldID(pid:701,field:editor.identity,context:Policy.codexID,composer:place)
+    let form = ReplyFixture("AXGroup")
+    form.childrenInChat = [editor]
+    let footer = ReplyFixture("AXStaticText",nil,"Unrelated footer")
+    let pane = ReplyFixture("AXGroup",CGRect(x:270,y:45,width:860,height:680))
+    let old = ReplyFixture("AXStaticText",nil,"Old content")
+    pane.visibleItems = [old]
+    let side = ReplyFixture("AXGroup",pane.chatBounds)
+    side.traits?.subrole = "AXLandmarkNavigation"
+    let privateRow = ReplyFixture("AXStaticText",nil,"Elsewhere")
+    side.visibleItems = [privateRow]
+    let question = "Green boats at noon?"
+    let answer = "Three boats crossed the bay. ⛵"
+    let q = ReplyFixture("AXStaticText",nil,question)
+    let qh = ReplyFixture("AXHeading",nil,"You said:")
+    let ah = ReplyFixture("AXHeading",nil,"ChatGPT said:")
+    let done = ReplyFixture("AXButton")
+    done.label = "Copy response"
+    let a = ReplyFixture("AXStaticText",nil,answer)
+    let now = Date()
+    func feed(_ value: String) {
+        var s = snap(value)
+        s.activityAge = 0.05
+        r.observe(.field(key,Policy.chatName,s,true))
+    }
+    func scan(_ base: ChatBaseline? = nil, routeOK: Bool = true) -> DesktopReplySample {
+        let prompt = base == nil ? nil : question
+        let first = DesktopChatReader.inspect(editor,window:window,appID:Policy.codexID,before:base,prompt:prompt)
+        if base != nil { check(first.status == .noText,"ordinary ordered scan reproduces missing text") }
+        return DDReplyRecovery.inspect(first,editor:editor,frame:frame,before:base,prompt:prompt,sawStop:false,
+                                       routeOK:{ routeOK },hit:{ _ in nil })
+    }
+    // The first read missed the empty state and already contained one
+    // letter. The transcript branch has not been added to the page yet.
+    page.childrenInChat = [side,footer,form]
+    feed("G")
+    let missed = scan()
+    check(missed.baseline?.surfaceIssue == .noAlignedPane && missed.baseline?.rendered == nil,
+          "no evidence when the transcript has not mounted")
+    r.acceptDesktopSample(missed,key:key,expected:nil,now:now)
+    var draft = FieldDraft(snap("G"),source:Policy.chatName)
+    feed("Gr")
+    _ = draft.observe(snap("Gr"),recentActivity:true)
+    check(r.needsDesktopBaseline(key,draft:draft),"retry the pre-send check while the user is typing")
+    page.childrenInChat = [side,footer,form,pane]
+    let ready = scan()
+    guard let base = ready.baseline, let rendered = base.rendered else {
+        check(false,"structural pre-send baseline found"); return
+    }
+    check(rendered.origin == .adjacent && CFEqual(rendered.pane,pane.identity) && old.reads == 0,
+          "a sibling after the editor supplies an identity-only baseline with no point hits")
+    r.acceptDesktopSample(ready,key:key,expected:nil,now:now)
+    check(!r.needsDesktopBaseline(key,draft:draft),"a complete surface ends retries")
+    var s = "Gr"
+    for c in question.dropFirst(2) { s.append(c); feed(s) }
+    feed("")
+    guard let partial = r.entries.first else { check(false,"captured insertion"); return }
+    check(partial.text == String(question.dropFirst()) && !partial.canHaveReply &&
+          r.lastDesktopNote?.contains("partial draft") == true,"the leading letter remains provisional")
+    pane.visibleItems = [old,qh,q,ah,a,done]
+    let complete = scan(base)
+    check(complete.answer == answer && complete.wholeUserBubble && complete.status == .checking,
+          "reply recovered from the single focused column")
+    let measured = editor.chatBounds
+    editor.chatBounds = nil
+    form.chatBounds = frame
+    check(scan(base).status == .noColumn,"an unmeasured editor never authorizes the window")
+    form.chatBounds = CGRect(x:355,y:615,width:690,height:120)
+    check(scan(base).answer == answer,"the small verified input form can locate the same pane after a clear")
+    editor.chatBounds = measured
+    let id = partial.id
+    func read(_ sample: DesktopReplySample, _ time: Double) {
+        r.acceptDesktopSample(sample,key:key,expected:id,now:now.addingTimeInterval(time))
+    }
+    pane.visibleItems = [old,qh,q,ReplyFixture("AXStaticText",nil,"And another question"),ah,a,done]
+    let longer = scan(base)
+    check(!longer.wholeUserBubble,"matching just the start of a longer user message is not proof")
+    read(longer,1); read(longer,3)
+    check(r.entries == [partial],"no prefix adoption on longer user text")
+    read(complete,5)
+    check(r.entries == [partial],"one sample never changes a stored insertion")
+    read(complete,7); read(complete,9)
+    check(r.entries.count == 2 && r.entries.first?.replyTo == id && r.entries.first?.text == answer &&
+          r.entries.last?.text == question && r.entries.last?.edit?.visibleInitial == true,
+          "one exact linked pair after two stable readings")
+    check(r.reviewRecords.last?.quality.flags.contains(.visibleInitial) == true,
+          "a letter verified on screen remains reviewable")
+    check(r.reviewRecords.first?.first.userAttached == nil,"no manual attachment")
+    let other = ReplyFixture("AXGroup",pane.chatBounds)
+    other.visibleItems = [privateRow]
+    page.childrenInChat = [side,footer,form,pane,other]
+    check(scan(base).status == .ambiguous && privateRow.reads == 0,"two aligned branches fail closed")
+    page.childrenInChat = [side,footer,form,other]
+    check(scan(base).status == .changed && privateRow.reads == 0,"a different branch cannot replace the old one")
+    check(scan(base,routeOK:false).status == .changed && privateRow.reads == 0,"a changed route cancels recovery")
+    check(scan(missed.baseline).status == .noAlignedPane,"a post-send pane cannot supply an earlier baseline")
+    check(footer.reads == 0 && side.reads == 0 && old.reads == 0,"no old messages, side panels or footer text")
+    r.setIncluded(id,false)
+    check(r.exportRecords.isEmpty,"excluding the corrected draft also excludes the response")
+    r.setIncluded(id,true)
+    let export = root.appendingPathComponent("verified-letter.jsonl")
+    check(r.finishExport(to:export),"export recovered pair")
+    let rows = try Data(contentsOf:export).split(separator:10).map {
+        try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any]
+    }
+    check(rows.count == 2 && rows[0]["text"] as? String == question && rows[0]["role"] as? String == "user" &&
+          rows[0]["submissionConfirmed"] as? Bool == false && rows[1]["replyTo"] as? String == id.uuidString &&
+          rows[1]["method"] as? String == "visible_agent_reply" && rows[1]["text"] as? String == answer,
+          "one marked on-screen prompt and an automatically linked reply on disk")
+    for prefix in ["Old ", "A", "x"] {
+        var seed = snap(prefix)
+        seed.activityAge = prefix == "A" ? 4 : 0.06
+        seed.inferredCaret = prefix == "x"
+        var prefill = FieldDraft(seed,source:Policy.chatName)
+        for suffix in ["b","bo","boa","boat"] { _ = prefill.observe(snap(prefix+suffix),recentActivity:true) }
+        if var saved = prefill.entry {
+            saved.edit?.end = .cleared
+            check(prefill.candidateForVisibleMatch(saved) == nil,"no prefill, stale activity or inferred caret")
+        } else { check(false,"prefill insertion fixture") }
+    }
+}
+
+// The bundled terminal sends vscode/codex-tui metadata and a "user"
+// trigger. The history prompt and the typed rollout can arrive either way.
+@MainActor private func typedCLITurns(_ root: URL) throws {
+    step("Codex CLI typed local turns, history reconciliation and final-only export")
+    let base = root.appendingPathComponent("cli-typed")
+    let sessions = base.appendingPathComponent("sessions")
+    try Vault.makePrivate(sessions)
+    let history = base.appendingPathComponent(".codex.jsonl")
+    let file = sessions.appendingPathComponent("rollout-terminal.jsonl")
+    let thread = UUID().uuidString, other = UUID().uuidString
+    let r = Recorder(options:Options(["--show"]),base:base,simulated:true)
+    r.appear(); r.simulateAccess(true,screen:false)
+    r.policy.apps = [:]; r.policy.tools = [.codex]; r.policy.docs = false
+    r.policy.slackWeb = false; r.policy.agentReplies = true; r.confirmSetup()
+    let now = Date().addingTimeInterval(0.05)
+    var index = 0
+    func write(_ payload: [String:Any], type: String = "event_msg") throws {
+        let stamp = Date.ISO8601FormatStyle(includingFractionalSeconds:true).format(now.addingTimeInterval(Double(index)*0.001))
+        try append(row(["type":type,"ordinal":index,"timestamp":stamp,"payload":payload]),to:file)
+        index += 1
+    }
+    func submitted(_ text: String) throws {
+        try append(row(["ts":Int(now.timeIntervalSince1970),"text":text,"session_id":thread]),to:history)
+        r.pollHistories(drain:true)
+    }
+    func begin(_ id:String, _ text:String, trigger:String = "user") throws {
+        try write(["type":"task_started","turn_id":id,"turn_attribution":["turn_trigger":trigger]])
+        try write(["type":"message","role":"user","content":[["type":"input_text","text":"Private context"]]],type:"response_item")
+        try write(["type":"item_completed","turn_id":id,"thread_id":thread,
+                   "item":["id":"u-"+id,"type":"UserMessage","content":[["type":"text","text":text]]]])
+    }
+    func agent(_ id:String,_ text:String, phase:String = "final_answer",from source:String? = nil) throws {
+        try write(["type":"item_completed","turn_id":id,"thread_id":source ?? thread,
+                   "item":["id":"a-"+id,"type":"AgentMessage","phase":phase,"content":[["type":"Text","text":text]]]])
+    }
+    func complete(_ id:String,_ answer:String) throws {
+        try write(["type":"task_complete","turn_id":id,"last_agent_message":answer])
+        r.pollHistories(drain:true)
+    }
+    let q = "Check the green kite. ", a = "Hello 👋 from the `kite` folder."
+    try submitted(q)
+    guard let parent = r.entries.first, parent.method == .prompt else { check(false,"CLI history captured first"); return }
+    try write(["source":"vscode","originator":"codex-tui","thread_source":"user","id":thread,"session_id":thread],type:"session_meta")
+    try begin("first",q)
+    try agent("first","Progress",phase:"commentary")
+    try agent("first",a)
+    try write(["type":"message","role":"assistant","phase":"final_answer","content":[["type":"output_text","text":a]]],type:"response_item")
+    r.pollHistories(drain:true)
+    check(r.entries == [parent],"new CLI and history collapse before completion with desktop collection off")
+    try complete("first",a); try complete("first",a)
+    check(r.entries.count == 2 && r.entries.first?.replyTo == parent.id && r.entries.first?.text == a &&
+          r.entries.allSatisfy { $0.source == Tool.codex.rawValue },"typed CLI reply preserves actual history ID, source and text")
+    try begin("next","Another prompt"); try agent("next","Second reply"); try complete("next","Second reply")
+    let next = r.entries.first(where:{ $0.text == "Another prompt" })
+    try submitted("Another prompt")
+    check(r.entries.count == 4 && next?.method == .codex && r.entries.first?.replyTo == next?.id,
+          "late history does not duplicate a typed CLI-only turn")
+    try begin("blocked","Discarded",trigger:"automation"); try agent("blocked","Wrong"); try complete("blocked","Wrong")
+    try begin("other","Mismatched thread"); try agent("other","Wrong",from:other); try complete("other","Wrong")
+    try begin("partial","Interrupted"); try agent("partial","Wrong"); try write(["type":"turn_aborted"]); try complete("partial","Wrong")
+    try begin("canceled","Stopped"); r.pollHistories(drain:true)
+    r.pause(); r.start()
+    try agent("canceled","Wrong"); try complete("canceled","Wrong")
+    check(r.entries.filter { $0.method.isReply }.count == 2 && !r.entries.contains(where:{ $0.text == "Discarded" }),
+          "no cross-thread, automation, interruption or pause leaks")
+    let auto = try row(["type":"session_meta","payload":["source":"vscode","originator":"codex-tui","thread_source":"automation"]])
+    check(CodexChannel.classify(auto) == .ignored,"an automated TUI is not a human turn")
+    var desktopOnly = r.policy
+    desktopOnly.tools = []; desktopOnly.apps = [Policy.codexID:Policy.chatName]
+    var disabled = HistoryTail(.codex,at:file,now:now.addingTimeInterval(-1),session:true,newFile:true)
+    check(disabled.messages(policy:desktopOnly,now:now.addingTimeInterval(2),drain:true).isEmpty,
+          "desktop opt-in alone cannot read a terminal transcript")
+    var off = r.policy; off.agentReplies = false
+    var promptsOnly = HistoryTail(.codex,at:file,now:now.addingTimeInterval(-1),session:true,newFile:true)
+    check(promptsOnly.messages(policy:off,now:now.addingTimeInterval(2),drain:true).isEmpty,
+          "without replies the CLI keeps the existing history path")
+    let out = root.appendingPathComponent("cli-check.jsonl")
+    check(r.finishExport(to:out),"export typed CLI replies")
+    let data = String(decoding:try Data(contentsOf:out),as:UTF8.self)
+    check(!data.contains(thread) && !data.contains("Private context") && !data.contains("Wrong") &&
+          !data.contains("Progress") && data.contains("agent_session_reply"),"export excludes provider IDs and intermediate text")
+}
+
+@MainActor private func typedDesktopTurns(_ root: URL) throws {
+    step("Desktop completed items, steering, oversized outputs and source boundaries")
+    let path = root.appendingPathComponent("desktop-typed")
+    let sessions = path.appendingPathComponent("sessions")
+    try Vault.makePrivate(sessions)
+    let file = sessions.appendingPathComponent("rollout-typed.jsonl")
+    let thread = UUID().uuidString
+    let r = Recorder(options:Options(["--show"]),base:path,simulated:true)
+    r.appear(); r.simulateAccess(true,screen:false)
+    r.policy.tools = []; r.policy.apps = [Policy.codexID:Policy.chatName]
+    r.policy.slackWeb = false; r.policy.docs = false; r.policy.agentReplies = true
+    r.confirmSetup()
+    let stamp = Date.ISO8601FormatStyle(includingFractionalSeconds:true).format(Date().addingTimeInterval(0.01))
+    func write(_ payload: [String:Any], type: String = "event_msg", to other: URL? = nil) throws {
+        try append(row(["type":type,"timestamp":stamp,"payload":payload]),to:other ?? file)
+    }
+    func start(_ trigger: String = "composer") throws {
+        try write(["type":"task_started","turn_id":"one","turn_attribution":["turn_trigger":trigger]])
+    }
+    func item(_ id: String, _ text: String, _ role: String = "UserMessage",
+              phase: String? = nil, turn: String = "one", from source: String? = nil) throws {
+        var value: [String:Any] = ["id":id,"type":role,"content":[["type":role == "UserMessage" ? "text" : "Text","text":text]]]
+        value["phase"] = phase
+        try write(["type":"item_completed","thread_id":source ?? thread,"turn_id":turn,"item":value])
+    }
+    func complete(_ text: String) throws {
+        try write(["type":"task_complete","turn_id":"one","last_agent_message":text])
+        r.pollHistories(drain:true)
+    }
+    func answer(_ text: String) throws { try item("a",text,"AgentMessage",phase:"final_answer") }
+    try write(["source":"vscode","originator":"Codex Desktop","thread_source":"user","id":thread],type:"session_meta")
+    try start()
+    try write(["type":"message","role":"user","content":[["type":"input_text","text":"Injected"]]],type:"response_item")
+    try item("u1","Question")
+    try item("u1","Question")
+    try item("progress","Reading…","AgentMessage",phase:"commentary")
+    try item("hidden","hidden","Reasoning")
+    try answer("First result")
+    r.pollHistories(drain:true)
+    check(r.entries.map(\.text) == ["Question"],"no model input, repeated event, commentary or early answer")
+    try item("u2","Question")
+    try append(Data(("{\"timestamp\":\""+stamp+"\",\"ordinal\":23,\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"output\":\""+String(repeating:"x",count:1_280_000)+"\"}}\n").utf8),to:file)
+    try item("partial","Partial","AgentMessage",phase:"partial_answer")
+    try answer("Obsolete")
+    try answer("Final 🪁\n\nBody.")
+    try write(["type":"message","role":"assistant","phase":"final_answer","content":[["type":"output_text","text":"Final 🪁\n\nBody."]]],type:"response_item")
+    r.pollHistories(drain:true)
+    let latest = r.entries.first!.id
+    check(r.entries.count == 2 && r.entries.allSatisfy { $0.text == "Question" },"distinct steering items remain distinct")
+    try complete("Final 🪁\n\nBody.")
+    try complete("Final 🪁\n\nBody.")
+    check(r.entries.count == 3 && r.entries.first?.replyTo == latest && r.entries.first?.text == "Final 🪁\n\nBody.",
+          "one final answer after tool traffic, linked to the last steering prompt")
+    for trigger in ["remote_ios","automation","subagent"] {
+        try start(trigger); try item("u","Disallowed"); try answer("Wrong"); try complete("Wrong")
+        check(r.entries.count == 3,"ignore \(trigger)")
+    }
+    try start(); try item("u","Wrong thread",from:UUID().uuidString); try answer("Wrong"); try complete("Wrong")
+    try start(); try item("u","Wrong turn",turn:"not-one"); try answer("Wrong"); try complete("Wrong")
+    check(r.entries.count == 3,"mismatched thread and turn fail closed")
+    try start(); try item("u","Okay"); try item("u2","password=synthetic"); try answer("Wrong"); try complete("Wrong")
+    try start(); try item("u","Interrupted"); try answer("Wrong"); try write(["type":"turn_aborted"]); try complete("Wrong")
+    try start(); try item("u","Before pause"); r.pollHistories(drain:true)
+    r.pause(); r.start(); try answer("Wrong"); try complete("Wrong")
+    check(r.entries.filter { $0.method.isReply }.count == 1,"no reply across a filtered prompt, interruption or pause")
+    let auto = try row(["type":"session_meta","payload":["source":"vscode","thread_source":"automation"]])
+    check(CodexChannel.classify(auto) == .ignored,"a scheduled desktop task is not an interactive session")
+    let out = root.appendingPathComponent("typed.jsonl")
+    check(r.finishExport(to:out),"export typed messages")
+    let json = String(decoding:try Data(contentsOf:out),as:UTF8.self)
+    check(!json.contains(thread) && !json.contains("Wrong") && !json.contains("Obsolete") && json.contains("agent_session_reply"),
+          "provider identifiers, tools and superseded results absent")
+}
+
+@MainActor private func workConversation(_ root: URL) throws {
+    step("Work starts with a blank chat and verifies the new prompt before accepting a reply")
+    let frame = CGRect(x:10,y:20,width:1170,height:780)
+    let window = AXUIElementCreateApplication(8898)
+    let page = ReplyFixture("AXWebArea",frame)
+    page.pageURL = URL(string:"app://-/index.html#/c/first")
+    let editor = ReplyFixture("AXTextArea",CGRect(x:340,y:670,width:620,height:60))
+    let key = FieldID(pid:8191,field:editor.identity,context:Policy.codexID,
+                      composer:ComposerLocation(window:window,role:"AXTextArea",identifier:"message",bounds:editor.chatBounds))
+    let form = ReplyFixture("AXGroup",CGRect(x:320,y:650,width:670,height:100))
+    let control = ReplyFixture("AXButton")
+    control.label = "Stop generating"
+    form.childrenInChat = [editor,control]
+    page.childrenInChat = [form]
+    let outside = ReplyFixture("AXGroup",CGRect(x:10,y:40,width:250,height:600))
+    outside.traits?.subrole = "AXLandmarkNavigation"
+    let privateRow = ReplyFixture("AXStaticText",nil,"Another chat")
+    outside.visibleItems = [privateRow]
+    let prompt = "What is the test?"
+    let ask = ReplyFixture("AXArticle",CGRect(x:320,y:210,width:670,height:100))
+    let q = ReplyFixture("AXStaticText",nil,prompt)
+    let edit = ReplyFixture("AXButton")
+    edit.label = "Edit message"
+    ask.visibleItems = [ReplyFixture("AXHeading",nil,"You said:"),q,edit]
+    func response(_ body: String) -> ReplyFixture {
+        let box = ReplyFixture("AXArticle",CGRect(x:320,y:340,width:670,height:200))
+        let copy = ReplyFixture("AXButton")
+        copy.label = "Copy response"
+        box.visibleItems = [ReplyFixture("AXHeading",nil,"ChatGPT said:"),ReplyFixture("AXStaticText",nil,body),copy]
+        return box
+    }
+    let r = Recorder(options:Options(["--show"]),base:root.appendingPathComponent("new-work"),simulated:true)
+    r.appear(); r.simulateAccess(true,screen:false)
+    r.policy.tools = []; r.policy.apps = [Policy.codexID:Policy.chatName]
+    r.policy.docs = false; r.policy.slackWeb = false; r.policy.replyScope = .withChatGPT; r.confirmSetup()
+    let now = Date()
+    let base = ChatBaseline(page:window,route:nil,tail:[],windowOnly:true,workColumn:true)
+    func read(_ seconds: Double, _ id: UUID) -> DesktopReplySample {
+        let sample = WorkConversation.read(editor,window:window,frame:frame,before:base,prompt:prompt,sawStop:seconds>1)
+        r.acceptDesktopSample(sample,key:key,expected:id,now:now.addingTimeInterval(seconds))
+        return sample
+    }
+    func send() -> UUID {
+        for s in ["",prompt,""] { r.observe(.field(key,Policy.chatName,snap(s),true)) }
+        return r.entries.first!.id
+    }
+    let stale = send()
+    control.label = "Send"
+    page.childrenInChat = [form,outside,ask,response("Previous response")]
+    _ = read(1,stale); _ = read(3,stale)
+    check(!r.entries.contains { $0.method.isReply },"an old complete pair cannot confirm a window-only send")
+    let id = send()
+    check(r.pendingChatStatus(stale) == nil && r.entries.contains { $0.id == stale },
+          "a repeated send in the same window cannot feed a fresh answer to an old unmatched draft")
+    control.label = "Stop generating"
+    page.childrenInChat = [outside,form,ask]
+    let pending = read(4,id)
+    check(pending.status == .streaming && pending.wholeUserBubble && pending.answer == nil,
+          "a verified prompt and live generation establish freshness")
+    control.label = "Send"
+    page.childrenInChat = [outside,form,ask,response("New response 🪁")]
+    check(read(6,id).answer == "New response 🪁","read independent message articles below the new question")
+    page.childrenInChat = [outside,form,ask,response("New response 🪁")]
+    _ = read(8,id)
+    check(r.entries.first?.replyTo == id && r.entries.first?.text == "New response 🪁" &&
+          r.entries.filter { $0.method.isReply }.count == 1,"a rebuilt answer is saved once on stable evidence")
+    check(privateRow.reads == 0 && outside.reads == 0,"never read the neighboring chat")
+    let initial = WorkConversation.read(editor,window:window,frame:frame,before:nil,prompt:nil,sawStop:false)
+    check(initial.baseline?.workColumn == true && initial.baseline?.tail.isEmpty == false,"pre-send sample stores new column identities")
+    page.pageURL = URL(string:"app://-/index.html#/c/second")
+    check(WorkConversation.read(editor,window:window,frame:frame,before:initial.baseline,prompt:prompt,sawStop:true).status == .changed,
+          "a different conversation cannot supply a response")
+    page.pageURL = URL(string:"https://chatgpt.com.example.org/c/first")
+    check(WorkConversation.read(editor,window:window,frame:frame,before:base,prompt:prompt,sawStop:true).status == .unsafePage,
+          "untrusted web content cannot supply a response")
+    r.pause()
+}
+
+// Native list of whole-message AXDescription values, zero-size layout
+// nodes and a small footer sibling on the composer path.
+private func openCLIStyleList() {
+    step("Native transcript list with description text and no usable message frames")
+    let frame = CGRect(x:0,y:0,width:900,height:700)
+    let window = AXUIElementCreateApplication(9650)
+    let page = ReplyFixture("AXWebArea",frame)
+    page.pageURL = URL(string:"app://-/index.html#/c/list-demo")
+    let editor = ReplyFixture("AXTextArea",CGRect(x:300,y:640,width:500,height:30))
+    let control = ReplyFixture("AXButton")
+    control.label = "Stop generating"
+    let small = ReplyFixture("AXGroup",CGRect(x:400,y:600,width:20,height:20))
+    let form = ReplyFixture("AXGroup",CGRect(x:270,y:625,width:560,height:65))
+    form.childrenInChat = [small,editor,control]
+    let navigation = ReplyFixture("AXList",CGRect(x:0,y:20,width:200,height:600))
+    navigation.traits?.subrole = "AXLandmarkNavigation"
+    let privateRow = ReplyFixture("AXStaticText",nil,"Unrelated text")
+    navigation.childrenInChat = [privateRow]
+    let list = ReplyFixture("AXList",.zero)
+    let wrapper = ReplyFixture("AXGroup",.zero)
+    wrapper.visibleItems = [list]
+    page.childrenInChat = [navigation,wrapper,form]
+    let baseline = WorkConversation.read(editor,window:window,frame:frame,before:nil,prompt:nil,sawStop:false)
+    guard let before = baseline.baseline else { check(false,"native pre-send baseline"); return }
+    let q = ReplyFixture("AXStaticText",.zero)
+    q.label = "Please supply a unique test phrase."
+    let a = ReplyFixture("AXStaticText",.zero)
+    a.label = "Native list reply 🪁\n\nSecond paragraph."
+    list.childrenInChat = [q,a]
+    let pending = WorkConversation.read(editor,window:window,frame:frame,before:before,prompt:q.label,sawStop:false)
+    check(pending.status == .streaming && pending.wholeUserBubble && pending.answer == nil,"read the exact prompt but not the streaming answer")
+    control.label = "Send message"
+    let finished = WorkConversation.read(editor,window:window,frame:frame,before:before,prompt:q.label,sawStop:true)
+    check(finished.status == .checking && finished.wholeUserBubble && finished.answer == a.label,"whole final response from native description")
+    let unwitnessed = WorkConversation.read(editor,window:window,frame:frame,before:before,prompt:q.label,sawStop:false)
+    check(unwitnessed.answer == nil,"unlabeled text needs observed generation")
+    let extra = ReplyFixture("AXStaticText",.zero,"Potential extra content")
+    list.childrenInChat = [q,a,extra]
+    check(WorkConversation.read(editor,window:window,frame:frame,before:before,prompt:q.label,sawStop:true).answer == nil,"do not truncate a multiple-entry message")
+    check(privateRow.reads == 0,"do not read sidebar content while discovering lists")
+}
+
+// Same column proportions as Work Mode with the Question panel open.
+// Use invented text. In this layout the only speaker clue is a Copy action.
+@MainActor private func completedWorkReply(_ root: URL) throws {
+    step("Work Mode question card, scrolling, progress, tool summary and final response in Review")
+    let r = Recorder(options:Options(["--show"]),base:root.appendingPathComponent("work-card"),simulated:true)
+    r.appear(); r.simulateAccess(true,screen:false)
+    r.policy.apps = [Policy.codexID:Policy.chatName]; r.policy.tools = []
+    r.policy.docs = false; r.policy.slackWeb = false; r.policy.replyScope = .withChatGPT; r.confirmSetup()
+    let frame = CGRect(x:818,y:48,width:1230,height:1255)
+    let window = AXUIElementCreateApplication(9908)
+    let page = ReplyFixture("AXWebArea",frame)
+    page.pageURL = URL(string:"app://-/index.html#/c/demo")
+    let editor = ReplyFixture("AXTextArea",CGRect(x:1326,y:1232,width:420,height:30))
+    let key = FieldID(pid:9100,field:editor.identity,context:Policy.codexID,
+        composer:ComposerLocation(window:window,role:"AXTextArea",identifier:"main",bounds:editor.chatBounds))
+    func button(_ label: String) -> ReplyFixture {
+        let node = ReplyFixture("AXButton")
+        node.label = label
+        return node
+    }
+    let send = button("Stop working (Esc)")
+    let form = ReplyFixture("AXGroup",CGRect(x:1269,y:1216,width:756,height:63))
+    form.childrenInChat = [editor,send]
+    let sidebar = ReplyFixture("AXGroup",CGRect(x:818,y:48,width:427,height:1255))
+    let panel = ReplyFixture("AXScrollArea",CGRect(x:1246,y:104,width:802,height:1100))
+    let card = ReplyFixture("AXGroup",CGRect(x:1269,y:927,width:756,height:278))
+    card.childrenInChat = [ReplyFixture("AXStaticText",nil,"Question"),ReplyFixture("AXTextArea"),button("Skip"),button("Send")]
+    let prompt = "Tell me about the blue kite."
+    let ask = ReplyFixture("AXGroup",CGRect(x:1496,y:367,width:529,height:135))
+    let question = ReplyFixture("AXStaticText",CGRect(x:1519,y:385,width:460,height:30),prompt)
+    let userCopy = button("Copy")
+    userCopy.chatBounds = CGRect(x:1988,y:476,width:24,height:24)
+    ask.childrenInChat = [question,userCopy]
+    let progress = ReplyFixture("AXStaticText",nil,"Looking for a kite.")
+    let work = ReplyFixture("AXStaticText",nil,"Ran command")
+    let agent = ReplyFixture("AXGroup")
+    agent.childrenInChat = [progress,work]
+    panel.visibleItems = []
+    panel.childrenInChat = [ask,agent]
+    page.childrenInChat = [sidebar,panel,card,form]
+    for s in ["",prompt,""] { r.observe(.field(key,Policy.chatName,snap(s),true)) }
+    let id = r.entries.first!.id, now = Date()
+    let base = ChatBaseline(page:window,route:nil,tail:[],windowOnly:true,workColumn:true)
+    func read(_ t: Double) -> DesktopReplySample {
+        let sample = WorkConversation.read(editor,window:window,frame:frame,before:base,prompt:prompt,sawStop:t>1)
+        r.acceptPendingReply(sample,key:key,expected:id,now:now.addingTimeInterval(t))
+        return sample
+    }
+    r.observe(.idle("Focus on the question"))
+    let waiting = read(1)
+    check(waiting.status == .streaming && waiting.wholeUserBubble && waiting.answer == nil,
+          "a user copy action on the right and the main stop control identify the pending prompt")
+    page.childrenInChat = [sidebar,panel,form]
+    let paragraphs = ["The kite is blue.", "It landed beside the lake."]
+    agent.childrenInChat = [progress,work] + paragraphs.map { ReplyFixture("AXStaticText",nil,$0) } + [button("Copy")]
+    _ = read(3); _ = read(5)
+    check(r.entries.count == 1 && r.pendingChatStatus(id) != nil,"no partial output or card during generation")
+    send.label = "Send message"
+    question.chatBounds?.origin.y = -158
+    ask.chatBounds?.origin.y = -171
+    userCopy.chatBounds?.origin.y = -72
+    let sample = read(6)
+    check(sample.answer == paragraphs.joined(separator:"\n\n") && r.entries.count == 1,
+          "work summary separates the final text even after the prompt scrolls up")
+    _ = read(8); _ = read(10)
+    let results = r.reviewRecords.filter { $0.first.replyTo == id }
+    check(results.count == 1 && results.first?.preview == paragraphs.joined(separator:"\n\n") &&
+          r.pendingChatStatus(id) == nil && !r.allowsReviewReply(r.entries.last!),"only one complete reply appears automatically")
+    check(sidebar.reads == 0,"the sidebar is not a source of message content")
+    r.reviewing = true
+    try render(r,"completed-work")
+    r.pause()
+}
+
+@MainActor private func liveChatUpdates(_ root: URL) throws {
+    step("Live ChatGPT updates, complete insertions, action rows and content-free matcher replay")
+    let path = root.appendingPathComponent("live-chat")
+    let r = Recorder(options:Options(["--show"]),base:path,simulated:true)
+    r.appear(); r.simulateAccess(true,screen:false)
+    r.policy.apps = [Policy.codexID:Policy.chatName]; r.policy.tools = []
+    r.policy.docs = false; r.policy.slackWeb = false; r.policy.replyScope = .withChatGPT; r.confirmSetup()
+    let window = AXUIElementCreateApplication(9820)
+    let frame = CGRect(x:0,y:0,width:1000,height:780)
+    let page = ReplyFixture("AXWebArea",frame)
+    page.pageURL = URL(string:"app://-/index.html#/c/synthetic-test")
+    let editor = ReplyFixture("AXTextArea",CGRect(x:300,y:680,width:600,height:52))
+    let key = FieldID(pid:9819,field:editor.identity,context:Policy.codexID,
+        composer:ComposerLocation(window:window,role:"AXTextArea",identifier:"main",bounds:editor.chatBounds))
+    func button(_ label:String) -> ReplyFixture { let b = ReplyFixture("AXButton"); b.label = label; return b }
+    func text(_ s:String) -> ReplyFixture { ReplyFixture("AXStaticText",nil,s) }
+    let send = button("Stop working")
+    let pane = ReplyFixture("AXGroup",CGRect(x:290,y:60,width:640,height:580))
+    page.childrenInChat = [pane,editor,send]
+    let prompt = "test!"
+    let heading = ReplyFixture("AXHeading",nil,"You said:")
+    let q = text(prompt)
+    let assistant = ReplyFixture("AXHeading",nil,"ChatGPT said:")
+    let prefix = [heading,q,button("Copy message"),assistant]
+    let base = ChatBaseline(page:window,route:nil,tail:[],windowOnly:true,workColumn:true)
+    // The composer initially has a placeholder character. Only the
+    // inserted span is owned until a complete prompt is corroborated.
+    func feed(_ s:String) { r.observe(.field(key,Policy.chatName,snap(s,0),true)) }
+    feed("\u{fffc}")
+    for n in 1...prompt.count {
+        let s = String(prompt.prefix(n))
+        r.observe(.field(key,Policy.chatName,snap(s+"\u{fffc}",n),true))
+    }
+    feed("")
+    guard let entry = r.entries.first, entry.text == prompt else { check(false,"full five-character insertion available"); return }
+    let id = entry.id, now = Date()
+    check(entry.edit?.basis == .insertion && !entry.canHaveReply && r.pendingChatStatus(id) != nil,
+          "a complete insertion begins a provisional watch without changing the prompt")
+    @discardableResult func read(_ t:Double) -> DesktopReplySample {
+        let sample = WorkConversation.read(editor,window:window,frame:frame,before:base,prompt:prompt,sawStop:t>1)
+        r.acceptPendingReply(sample,key:key,expected:id,now:now.addingTimeInterval(t))
+        return sample
+    }
+    pane.childrenInChat = prefix + [text("I "),text("checked "),text("the file"),text("."),text("Read files")]
+    let pending = read(1)
+    check(pending.status == .streaming && pending.answer == nil && r.pendingChatPreview(id) == "I checked the file.",
+          "preview preserves inline words and drops the desktop activity label")
+    check(r.entries == [entry] && !r.exportRecords.contains(where: { $0.first.method.isReply }),
+          "live text does not enter the project or export")
+    send.label = "Send message"
+    let early = read(2)
+    read(5)
+    check(early.answer == nil && r.entries == [entry],"a temporary send button and stable progress are insufficient")
+    send.label = "Stop working"
+    pane.childrenInChat = prefix + [text("I found")]
+    read(5.1)
+    pane.childrenInChat = prefix + [text("I found the guide."),text("Read files")]
+    read(5.2)
+    r.changeFocus()
+    r.acceptPendingReply(DesktopReplySample(.changed),key:key,expected:id,now:now.addingTimeInterval(5.3))
+    let updates = ["I checked the file.","I found the guide."]
+    check(r.pendingChatPreview(id) == updates.joined(separator:"\n\n"),
+          "a vanished message survives focus loss and a growing preview only appears once")
+    send.label = "Send message"
+    let answer = "I opened the guide, then closed it.\n\nThe kite is green."
+    pane.childrenInChat = prefix + [text("I checked the file."),text("Read files"),ReplyFixture("AXHeading",nil,"ChatGPT said:"),
+        text("I "),text("opened "),text("the guide"),text(", then closed it."),text("The kite is green."),button("Copy")]
+    let complete = read(6)
+    check(complete.answer == answer && r.pendingChatPreview(id) == (updates+[answer]).joined(separator:"\n\n") && r.entries.count == 1,
+          "the final section follows both updates, even when one has vanished from the pane")
+    let layout = complete.layout ?? []
+    let encoded = String(decoding:try JSONEncoder().encode(layout),as:UTF8.self)
+    check(!encoded.contains(prompt) && !encoded.contains("guide") && !encoded.contains("synthetic-test") &&
+          !encoded.contains("Read files") && !encoded.contains("kite"),"the replay contains no text, titles or routes")
+    check(ChatScan.replayLayout(layout)?.status == .checking &&
+          ChatScan.replayLayout(pending.layout ?? [])?.status == .streaming &&
+          ChatScan.replayLayout(["shape1=not-a-shape"]) == nil,"matcher replay keeps role order and ignores invalid formats")
+    read(8); read(11)
+    check(r.entries.filter { $0.replyTo == id }.map(\.text) == [answer] && r.pendingChatPreview(id) == nil &&
+          r.entries.last?.edit?.visibleWhole == true && r.entries.last?.text == prompt &&
+          r.exportRecords.filter { $0.first.method.isReply }.count == 1,"one verified, exportable answer keeps the original prompt")
+    if let reply = r.exportRecords.first(where:{ $0.first.replyTo == id }) {
+        let saved = try JSONDecoder().decode(Entry.self,from:JSONEncoder().encode(reply.first))
+        let row = try JSONSerialization.jsonObject(with:JSONEncoder().encode(reply)) as! [String:Any]
+        let messages = row["assistantMessages"] as? [[String:String]]
+        check(saved.valid && saved.progressMessages == updates && row["text"] as? String == answer &&
+              messages?.compactMap{$0["phase"]} == ["progress","progress","final"] &&
+              messages?.compactMap{$0["text"]} == updates+[answer],
+              "saved and exported updates keep their order, without partial text or activity labels")
+        r.reviewing = true
+        try render(r,"reply-updates")
+        r.policy.earlierChatGPT = true
+        let earlier = ["I saw the kite."] + updates
+        let rowWithUpdates = ChatHistoryTurn(prompt:prompt,answer:answer,updates:earlier)
+        let pairs = RecordedChat.pairs(r.entries,excluding:r.excluded)
+        if let batch = ChatHistoryBatch.opened([rowWithUpdates],pairs:pairs) {
+            let count = r.acceptHistory(batch)
+            let recovered = r.entries.first{$0.replyTo == id}?.recoveredUpdates
+            check(count == 1 && r.entries.count == 2 && recovered?.messages == earlier &&
+                  r.exportRecords.first{$0.first.replyTo == id}?.first.allUpdates == updates,
+                  "recovery fills a missing update in place and leaves only the original observations selected")
+            if let recovered {
+                let file = path.appendingPathComponent("reply-before-inclusion.jsonl")
+                let vault = try Vault(base:path.appendingPathComponent("test-records"))
+                for item in r.entries { try vault.put(item) }
+                let restored = try WritingRecord.group(vault.all(),excluding:r.excluded)
+                try vault.export(records:restored,to:file)
+                let savedText = try String(contentsOf:file,encoding:.utf8)
+                check(!savedText.contains(earlier[0]) && savedText.contains(updates[0]) && savedText.contains(updates[1]),
+                      "after a vault reload the original live updates export without unchecked recovered text")
+                r.setIncluded(recovered.id,true)
+                check(r.acceptHistory(batch) == 0 && r.exportRecords.first{$0.first.replyTo == id}?.first.allUpdates == earlier,
+                      "selecting recovered updates survives a repeated scan without duplication")
+                r.setIncluded(recovered.id,false)
+                try render(r,"reply-recovered")
+            }
+        } else { check(false,"the live pair matches the fuller chat") }
+    } else { check(false,"complete turn with progress is exportable") }
+    let multi = "Line one. \nLine two."
+    pane.childrenInChat = [heading,text("Line one."),text("Line two."),button("Copy message"),assistant,text("Done"),button("Copy")]
+    let second = WorkConversation.read(editor,window:window,frame:frame,before:base,prompt:multi,sawStop:true)
+    check(second.wholeUserBubble && second.answer == "Done","rendered and composer paragraph spacing may differ")
+    let mismatch = WorkConversation.read(editor,window:window,frame:frame,before:base,prompt:"Line one.",sawStop:true)
+    check(!mismatch.wholeUserBubble && mismatch.answer == nil,"a new paragraph cannot be dropped to match a prefix")
+    pane.childrenInChat = prefix + [text(updates[0]),text("Read files"),ReplyFixture("AXHeading",nil,"ChatGPT said:"),
+                                   text(updates[1]),ReplyFixture("AXHeading",nil,"ChatGPT said:"),text(answer),button("Copy response")]
+    let remount = WorkConversation.read(editor,window:window,frame:frame,before:base,prompt:prompt,sawStop:true)
+    check(remount.visibleMessages == updates+[answer] && remount.answer == answer,
+          "multiple labelled updates after the last tool are preserved on a single returning read")
+    let start = "Could you check the wind at the lighthouse"
+    let full = start + " before launching our kite?"
+    func edited(_ value:String, _ t:Double) {
+        r.observe(.field(key,Policy.chatName,snap(value),true),now:now.addingTimeInterval(t))
+    }
+    edited("",12); edited(start,12.1)
+    r.observe(.unavailable(key.pid,"editor busy"),now:now.addingTimeInterval(15))
+    edited(start,16); edited(full,16.2); edited("",16.4)
+    check(r.entries.count == 3 && r.entries.first?.text == full && r.pendingChatStatus(r.entries[0].id) != nil,
+          "a confirmed draft returning unchanged after a read interruption can start one reply watch")
+    r.pause()
+}
+
+@MainActor private func backgroundWorkReplies(_ root: URL) throws {
+    step("Independent pending Work replies survive focus and route changes")
+    let r = Recorder(options:Options(["--show"]),base:root.appendingPathComponent("background-work"),simulated:true)
+    r.appear(); r.simulateAccess(true,screen:false)
+    r.policy.apps = [Policy.codexID:Policy.chatName]; r.policy.tools = []
+    r.policy.docs = false; r.policy.slackWeb = false; r.policy.replyScope = .withChatGPT; r.confirmSetup()
+    let window = AXUIElementCreateApplication(9618), other = AXUIElementCreateApplication(9619)
+    let k1 = FieldID(pid:9600,field:AXUIElementCreateApplication(9616),context:Policy.codexID,
+        composer:ComposerLocation(window:window,role:"AXTextArea",identifier:"editor",bounds:nil))
+    let k2 = FieldID(pid:9600,field:AXUIElementCreateApplication(9617),context:Policy.codexID,
+        composer:ComposerLocation(window:other,role:"AXTextArea",identifier:"editor",bounds:nil))
+    let a = "Tell me the color of the violet kite.", b = "Tell me about the lighthouse outside."
+    let now = Date()
+    func send(_ key:FieldID,_ prompt:String) -> UUID {
+        for value in ["",prompt,""] { r.observe(.field(key,Policy.chatName,snap(value),true)) }
+        return r.entries.first!.id
+    }
+    func state(_ kind:DesktopReplyStatus, _ route:String, _ user:AXUIElement? = nil,_ answer:String? = nil) -> DesktopReplySample {
+        var sample = DesktopReplySample(kind,user:user,answer:answer,route:route)
+        sample.stopControl = kind == .streaming
+        sample.wholeUserBubble = user != nil
+        return sample
+    }
+    let id1 = send(k1,a)
+    r.acceptPendingReply(state(.streaming,"first"),key:k1,expected:id1,now:now.addingTimeInterval(0.5))
+    r.changeFocus()
+    let id2 = send(k2,b)
+    let q2 = AXUIElementCreateApplication(9621)
+    r.acceptPendingReply(state(.streaming,"second",q2),key:k2,expected:id2,now:now.addingTimeInterval(1))
+    r.changeFocus()
+    r.acceptPendingReply(state(.changed,"other"),key:k1,expected:id1,now:now.addingTimeInterval(2))
+    check(r.pendingChatStatus(id1) != nil && r.pendingChatStatus(id2) != nil,
+          "new conversation and focus changes retain both outstanding turns")
+    let q1 = AXUIElementCreateApplication(9620)
+    for t in [2.1,3.4] {
+        r.acceptPendingReply(state(.checking,"second",q2,"A tall white lighthouse."),key:k2,expected:id2,now:now.addingTimeInterval(t))
+    }
+    for t in [3.5,5.0] {
+        r.acceptPendingReply(state(.checking,"first",q1,"Violet fabric."),key:k1,expected:id1,now:now.addingTimeInterval(t))
+    }
+    check(r.entries.filter{$0.method.isReply}.count == 2 &&
+          r.entries.contains{$0.replyTo == id1 && $0.text == "Violet fabric."} &&
+          r.entries.contains{$0.replyTo == id2 && $0.text == "A tall white lighthouse."},
+          "both final replies save while no writing field has focus")
+    check(r.reviewGroups.map(\.id) == [id1,id2] &&
+          r.reviewGroups[0].records.map(\.preview) == [a,"Violet fabric."] &&
+          r.reviewGroups[1].records.map(\.preview) == [b,"A tall white lighthouse."],
+          "the newest answer brings its own prompt to the top when replies arrive out of order")
+    let testVault = try Vault(base:root.appendingPathComponent("pairs"))
+    for entry in r.entries { try testVault.put(entry) }
+    let restored = try WritingRecord.group(testVault.all())
+    check(WritingRecord.reviewGroups(restored).map(\.id) == [id1,id2],"reopening a project restores pairs from existing reply links")
+    let file = root.appendingPathComponent("paired.jsonl")
+    try testVault.export(records:restored,to:file)
+    let rows = try Data(contentsOf:file).split(separator:10).map {
+        try JSONSerialization.jsonObject(with:$0) as! [String:Any]
+    }
+    check(rows.compactMap{$0["turnId"] as? String} == [id1,id2,id2,id1].map(\.uuidString) &&
+          rows.compactMap{$0["role"] as? String} == ["user","user","assistant","assistant"] &&
+          rows.compactMap{$0["replyTo"] as? String} == [id2.uuidString,id1.uuidString],
+          "chronological JSONL has a shared local turnId on both sides and preserves replyTo")
+    r.setIncluded(id1,false)
+    check(r.exportRecords.count == 2 && r.exportRecords.allSatisfy { $0.turnId == id2 },
+          "excluding a prompt hides the entire turn from export")
+    r.setIncluded(id1,true)
+    let answerID = r.entries.first{$0.replyTo == id1}!.id
+    r.setIncluded(answerID,false)
+    check(r.exportRecords.count == 3 && r.exportRecords.first{$0.id == id1}?.turnId == nil,
+          "a reply excluded separately leaves no link on the exported prompt")
+    r.setIncluded(answerID,true)
+    let third = send(k1,a)
+    r.acceptPendingReply(state(.streaming,"first"),key:k1,expected:third,now:now.addingTimeInterval(6))
+    r.changeFocus()
+    for t in [7.0,9.0] {
+        r.acceptPendingReply(state(.checking,"first",q1,"Violet fabric."),key:k1,expected:third,now:now.addingTimeInterval(t))
+    }
+    check(!r.entries.contains{$0.replyTo == third},"a repeated prompt cannot reuse an earlier complete bubble")
+    r.pause()
+    check(r.pendingChatStatus(third) == nil,"pause invalidates the background reader")
+    let frame = CGRect(x:0,y:0,width:800,height:650)
+    let page = ReplyFixture("AXWebArea",frame)
+    page.pageURL = URL(string:"app://-/index.html#/c/flat")
+    let editor = ReplyFixture("AXTextArea",CGRect(x:270,y:590,width:470,height:34))
+    let q = ReplyFixture("AXGroup")
+    let qc = ReplyFixture("AXButton"); qc.label = "Copy"
+    q.childrenInChat = [ReplyFixture("AXStaticText",nil,a),qc]
+    let reply = ReplyFixture("AXGroup")
+    let done = ReplyFixture("AXButton"); done.label = "Copy response"
+    reply.childrenInChat = [ReplyFixture("AXStaticText",nil,"A violet kite."),done]
+    let form = ReplyFixture("AXGroup",CGRect(x:260,y:580,width:500,height:60))
+    form.childrenInChat = [editor]
+    let sidebar = ReplyFixture("AXGroup",CGRect(x:0,y:0,width:200,height:650))
+    sidebar.childrenInChat = [ReplyFixture("AXStaticText",nil,"An unrelated conversation")]
+    page.childrenInChat = [sidebar,q,reply,form]
+    let baseline = ChatBaseline(page:window,route:"flat",tail:[],windowOnly:true,workColumn:true)
+    let result = WorkConversation.read(editor,window:window,frame:frame,before:baseline,prompt:a,sawStop:true)
+    check(result.answer == "A violet kite." && result.wholeUserBubble,
+          "frameless message siblings on the editor path can produce a complete reply")
+    check(result.layout?.contains(where:{$0.contains(a) || $0.contains("A violet kite.")}) == false &&
+          sidebar.reads == 0,"layout diagnostics contain structural facts only")
+
+    // A single message panel can outlive the composer. Drive the real
+    // scanner with the old input detached, then a complete page redraw.
+    let host = ReplyFixture("AXWindow",frame)
+    host.childrenInChat = [page]
+    let panel = ReplyFixture("AXGroup",CGRect(x:250,y:70,width:520,height:460))
+    let stop = ReplyFixture("AXButton"); stop.label = "Stop working"
+    form.childrenInChat = [editor,stop]
+    panel.childrenInChat = [q]
+    page.childrenInChat = [sidebar,panel,form]
+    let prior = ChatBaseline(page:host.identity,route:"flat",tail:[],windowOnly:true,workColumn:true)
+    let pending = WorkConversation.read(editor,window:host.identity,frame:frame,before:prior,prompt:a,sawStop:false)
+    check(pending.status == .streaming && pending.transcript != nil,"only an actual sent bubble pins a transcript")
+    let location = ComposerLocation(window:host.identity,role:"AXTextArea",identifier:"editor",bounds:editor.chatBounds)
+    let original = FieldID(pid:9600,field:editor.identity,context:Policy.codexID,composer:location)
+    var watch = DesktopReplyWatch(key:original,before:prior,prompt:r.entries.first{$0.id == id1}!,at:now)!
+    watch.distinctPrompt = true
+    _ = watch.observe(pending,at:now)
+    watch.suspend()
+    page.childrenInChat = [sidebar,panel]
+    panel.childrenInChat = [q,reply]
+    func retained() -> DesktopReplySample? {
+        WorkConversation.retained(page:page,region:panel,before:watch.readBaseline,prompt:a,sawStop:true)
+    }
+    check(retained()?.answer == "A violet kite.","the verified message panel can finish after the input disappears")
+    done.label = "Copy"
+    check(retained()?.answer == nil,"a generic Copy without a composer cannot end the pending turn")
+    done.label = "Copy response"
+    let otherQ = ReplyFixture("AXGroup")
+    otherQ.childrenInChat = [ReplyFixture("AXStaticText",nil,a),qc]
+    panel.childrenInChat = [otherQ,reply]
+    check(retained() == nil,"a replacement bubble with identical text cannot reuse the background transcript")
+    panel.childrenInChat = [q,reply]
+    page.pageURL = URL(string:"app://-/index.html#/c/another")
+    check(retained() == nil,"a changed page cannot supply a background answer")
+    let fresh = ReplyFixture("AXTextArea",editor.chatBounds)
+    form.childrenInChat = [fresh]
+    var wrapped = form
+    for _ in 0..<21 {
+        let group = ReplyFixture("AXGroup")
+        group.traits?.collapsed = true
+        group.childrenInChat = [wrapped]
+        wrapped = group
+    }
+    page.childrenInChat = [sidebar,panel,wrapped]
+    func recover() -> ReplyFixture? {
+        WorkConversation.returningEditor(window:host,location:location,route:"flat",identifier:{ _ in "editor" })
+    }
+    check(recover() == nil,"do not rebind to the same input on a different route")
+    page.pageURL = URL(string:"app://-/index.html#/c/flat")
+    fresh.traits?.protected = true
+    check(recover() == nil,"protected inputs are ineligible on return")
+    fresh.traits?.protected = false
+    let another = ReplyFixture("AXTextArea",editor.chatBounds)
+    form.childrenInChat = [fresh,another]
+    check(recover() == nil,"ambiguous replacement editors fail closed")
+    func findOnOpen() -> ReplyFixture? {
+        WorkConversation.returningEditor(window:host,location:nil,route:nil,identifier:{ _ in nil })
+    }
+    check(findOnOpen() == nil,"an open-chat scan also rejects competing composers")
+    form.childrenInChat = [fresh]
+    panel.childrenInChat = [otherQ,reply]
+    check(recover() === fresh && fresh.reads == 0 && sidebar.reads == 0,
+          "the new editor is found without keyboard focus or reading any field or sidebar text")
+    check(findOnOpen() === fresh && fresh.reads == 0 && sidebar.reads == 0,
+          "a chat opened from the sidebar needs no earlier input location, click or new message")
+    var caught = WorkConversation.read(fresh,window:host.identity,frame:frame,before:watch.readBaseline,prompt:a,sawStop:true)
+    caught.resumedEditor = FieldID(pid:9600,field:fresh.identity,context:Policy.codexID,composer:location)
+    check(watch.observe(caught,at:now.addingTimeInterval(12)) == nil && watch.status == .checking &&
+          CFEqual(watch.key.field,fresh.identity),"a rebuilt chat must pass the exact prompt and wait for stability")
+    check(watch.observe(caught,at:now.addingTimeInterval(14))?.replyTo == id1,
+          "catch-up attaches to the original local prompt after both editor and user node change")
+}
+
+// Drive the same documented payloads through the real recorder and vault.
+
+// Claude desktop 20.10192.1. The heading summarizes the answer, the loose
+// text announces progress, and each toolbar contains its own timestamp.
+@MainActor private func numberedClaudeReplies(_ root: URL) throws {
+    step("Numbered Claude chats, background completion, matching and review")
+    typealias Node = ChatFixture
+    func text(_ value:String) -> Node { Node("AXStaticText",value) }
+    func group(_ children:[Node],_ name:String = "") -> Node { Node("AXGroup",label:name,children:children) }
+    func button(_ name:String) -> Node { Node("AXButton",label:name) }
+    func bar(_ controls:[Node]) -> Node { Node("AXToolbar",label:"Message actions",children:controls) }
+    let question = "What is in the box?"
+    let answer = "There’s a tiny silver key. 🗝️\n\nTry the blue door."
+    let activity = text("Checking how to interpret this question.")
+    let sidebar = text("An unrelated chat")
+    let editor = Node("AXTextArea",label:"Write your prompt to Claude")
+    let composer = group([group([editor]),button("Use voice mode")])
+    let pane = group([composer])
+    let main = group([Node("AXToolbar",label:"Page tools"),pane],"Primary pane")
+    let page = Node("AXWebArea",children:[group([group([group([sidebar],"Sidebar"),main])])])
+    page.pageURL = URL(string:"https://claude.ai/new")
+    let window = Node("AXWindow",children:[page])
+    let place = ComposerLocation(window:window.identity,role:"AXTextArea",identifier:"composer",bounds:nil)
+    let key = FieldID(pid:333,field:editor.identity,context:Policy.claudeID,composer:place)
+    func read(_ start: ChatBaseline? = nil, _ prompt: String = "What is in the box? ") -> DesktopReplySample {
+        DesktopChatReader.inspect(editor,window:window.identity,appID:Policy.claudeID,
+                                  before:start,prompt:start == nil ? nil : prompt)
+    }
+    func user(_ ordinal:Int,_ total:Int) -> Node {
+        group([Node("AXHeading",children:[text("You said: " + question)]),
+               group([text(question),bar([text("2:20 AM"),button("Retry"),button("Edit"),button("Copy")])])],
+              "Message \(ordinal) of \(total)")
+    }
+    func response(_ total:Int, complete:Bool = true) -> Node {
+        let summary = Node("AXHeading",label:"Claude responded: There's a tiny silver key.")
+        let content = group([text("There’s a tiny "),text("silver key. 🗝️"),text("Try the blue door.")])
+        let tools = bar([button("Copy"),button("Read aloud"),button("Good response"),button("Bad response"),button("Retry"),text("2:37 AM")])
+        return group([group([summary,activity,content] + (complete ? [tools] : []))],"Message \(total) of \(total)")
+    }
+    let project = root.appendingPathComponent("numbered-Claude")
+    let r = Recorder(options:Options(["--show"]),base:project,simulated:true)
+    r.appear(); r.simulateAccess(true,screen:false)
+    r.policy.apps = [Policy.claudeID:"Claude"]; r.policy.tools = []
+    r.policy.docs = false; r.policy.slackWeb = false; r.policy.agentReplies = true
+    r.confirmSetup()
+    func send(_ initial:DesktopReplySample) -> UUID {
+        func field(_ s:String) { r.observe(.field(key,"Claude",snap(s),true)) }
+        field("")
+        r.acceptDesktopSample(initial,key:key,expected:nil,now:Date())
+        var s = ""
+        for ch in question + " " { s.append(ch); field(s) }
+        field("")
+        return r.entries.first!.id
+    }
+    let start = read()
+    guard let base = start.baseline, base.claudeCount == 0 else { check(false,"Claude /new baseline"); return }
+    let id = send(start)
+    let rows = group([user(1,1)])
+    let messages = group([text("Use the arrow keys to move between messages."),rows],"Chat messages")
+    pane.childrenInChat = [messages,composer]
+    page.pageURL = URL(string:"https://claude.ai/chat/one")
+    let echo = read(base)
+    check(echo.status == .noAnswer && echo.wholeUserBubble,"read the new user message before the assistant arrives")
+    let remounted = Node("AXTextArea",label:"Write your prompt to Claude")
+    composer.childrenInChat = [group([remounted])]
+    var fromPage = ClaudeConversation<Node>()
+    let detached = fromPage.read(page:page,before:base,prompt:question)
+    check(ClaudeConversation<Node>.page(of:editor) == nil && detached?.user === echo.user,
+          "the original chat stays readable after the composer is destroyed")
+    composer.childrenInChat = [group([editor])]
+    let promptRow = user(1,2)
+    rows.childrenInChat = [promptRow,response(2,complete:false)]
+    check(read(base).status == .noFinish,"a summary or progress line never completes the answer")
+    rows.childrenInChat = [promptRow,response(2)]
+    composer.childrenInChat = [group([editor]),button("Stop generating")]
+    check(read(base).status == .streaming,"stop control blocks an otherwise complete answer")
+    composer.childrenInChat = [group([editor]),button("Use voice mode")]
+    let finished = read(base)
+    check(finished.answer == answer && finished.wholeUserBubble && activity.reads == 0 && sidebar.reads == 0,
+          "read only the full body, skipping headings, timestamps, status and sidebar")
+    check(read(base,"What is in").answer == nil,"a prompt prefix cannot claim the answer")
+    let otherPage = Node("AXWebArea",children:[main])
+    otherPage.pageURL = page.pageURL
+    var foreign = ClaudeConversation<Node>()
+    check(foreign.read(page:otherPage,before:base,prompt:question)?.status == .changed,
+          "the first reply cannot be sourced from another page")
+    page.childrenInChat = [main]
+    let now = Date()
+    r.acceptPendingReply(echo,key:key,expected:id,now:now)
+    r.changeFocus()
+    for delay in [1.0,2.5,4.0] {
+        r.acceptPendingReply(finished,key:key,expected:id,now:now.addingTimeInterval(delay))
+    }
+    check(r.reviewRecords.count == 2 && r.reviewRecords.first?.first.replyTo == id &&
+          r.reviewRecords.first?.first.text == answer && r.reviewRecords.first?.source == "Claude",
+          "Claude alone can finish once in the background and appear in review")
+    let existing = read()
+    guard let prior = existing.baseline, prior.claudeCount == 2 else { check(false,"Claude numbered baseline"); return }
+    rows.childrenInChat = [user(1,2),response(2)]
+    check(read(prior).answer == nil,"remounting a previous identical turn cannot produce a new response")
+    let next = send(existing)
+    rows.childrenInChat = [user(3,4),response(4)]
+    page.pageURL = URL(string:"https://claude.ai/chat/two")
+    check(read(prior).status == .changed,"a different conversation cannot supply the answer")
+    page.pageURL = URL(string:"https://claude.ai/chat/one")
+    let again = read(prior)
+    check(again.answer == answer,"a genuine repeated prompt works with virtualized earlier turns")
+    r.pause(); r.start()
+    for t in [6.0,8.0] { r.acceptPendingReply(again,key:key,expected:next,now:now.addingTimeInterval(t)) }
+    check(!r.entries.contains { $0.replyTo == next },"pause cancels pending Claude reads")
+    let output = root.appendingPathComponent("claude-rendered.jsonl")
+    check(r.finishExport(to:output),"export the Claude desktop reply")
+    let exported = try Data(contentsOf:output).split(separator:10).map { try JSONSerialization.jsonObject(with:$0) as! [String:Any] }
+    let saved = exported.filter { $0["role"] as? String == "assistant" }
+    check(saved.count == 1 && saved.first?["text"] as? String == answer && saved.first?["replyTo"] as? String == id.uuidString,
+          "a single linked assistant message in the real JSONL export")
+}
+
+@MainActor private func codexHookReplies(_ root: URL) throws {
+    step("Codex completion hook records exact text without a visible reply or focused window")
+    let base = root.appendingPathComponent("completion-hook")
+    let r = Recorder(options:Options(["--show"]),base:base,simulated:true)
+    r.appear(); r.simulateAccess(true,screen:false)
+    r.policy.apps = [Policy.codexID:Policy.chatName]; r.policy.tools = []
+    r.policy.docs = false; r.policy.slackWeb = false
+    r.policy.replyScope = .withChatGPT; r.confirmSetup()
+    let window = AXUIElementCreateApplication(9648)
+    let key = FieldID(pid:9640,field:AXUIElementCreateApplication(9646),context:Policy.codexID,
+        composer:ComposerLocation(window:window,role:"AXTextArea",identifier:"editor",bounds:nil))
+    let prompt = "What does the purple lighthouse look like?"
+    let answer = "A violet lighthouse shines. 🪁\n\nIt is surrounded by snow."
+    func event(_ kind:String,_ turn:String,_ values:[String:Any] = [:]) throws {
+        var obj = values; obj["hook_event_name"] = kind; obj["session_id"] = "test-session"; obj["turn_id"] = turn
+        CodexHookInbox.accept(try JSONSerialization.data(withJSONObject:obj),base:base)
+    }
+    func send() -> UUID {
+        for value in ["",prompt,""] { r.observe(.field(key,Policy.chatName,snap(value),true)) }
+        let id = r.entries.first!.id
+        r.changeFocus()
+        return id
+    }
+    let id = send()
+    try event("UserPromptSubmit","first",["prompt":prompt,"transcript_path":NSNull()])
+    r.pollHistories()
+    check(r.codexHookNote?.contains("prompt received") == true,"prompt hook is visible in diagnostics")
+    try event("Stop","different",["last_assistant_message":answer])
+    r.pollHistories()
+    check(!r.entries.contains{$0.method.isReply},"unrelated turn ignored")
+    try event("Stop","first",["last_assistant_message":answer,"tool_output":"ignored"])
+    r.pollHistories()
+    check(r.entries.filter{$0.replyTo == id}.map(\.text) == [answer],"exact hook text saved and attached")
+    check(r.codexHookNote?.contains("completed reply received") == true,"hook completion is visible in diagnostics")
+    try event("Stop","first",["last_assistant_message":answer]); r.pollHistories()
+    check(r.entries.filter{$0.replyTo == id}.count == 1,"duplicate stop ignored")
+    try event("UserPromptSubmit","paused",["prompt":prompt]); r.pause()
+    try event("Stop","paused",["last_assistant_message":"Paused content"])
+    r.start(); try event("Stop","paused",["last_assistant_message":"Old interval"]); r.pollHistories()
+    check(r.entries.filter{$0.method.isReply}.count == 1,"no reply crosses recording intervals")
+    r.pause()
+
+    let config = root.appendingPathComponent("test-hook-config.json")
+    let existing = ["hooks":["Stop":[["hooks":[["type":"command","command":"echo existing"]]]]]]
+    try JSONSerialization.data(withJSONObject:existing).write(to:config)
+    let exe = "/some path/DiffData Write.app/Contents/MacOS/DiffDataWrite"
+    try CodexHookInbox.install(executable:exe,config:config)
+    try CodexHookInbox.install(executable:exe,config:config)
+    let obj = try JSONSerialization.jsonObject(with:Data(contentsOf:config)) as! [String:Any]
+    let hooks = obj["hooks"] as! [String:[[String:Any]]]
+    check(hooks["Stop"]?.count == 2 && hooks["UserPromptSubmit"]?.count == 1 && hooks["Interrupt"]?.count == 1,
+          "installer preserves existing hook and is idempotent")
+    try CodexHookInbox.install(executable:exe,config:config,remove:true)
+    let cleaned = try JSONSerialization.jsonObject(with:Data(contentsOf:config)) as! NSDictionary
+    check(cleaned.isEqual(to:existing),"uninstall leaves unrelated hooks intact")
+}
+
+private func audioFixture(_ format: AVAudioFormat, frames: Int) throws -> CMSampleBuffer {
+    let pcm = AVAudioPCMBuffer(pcmFormat:format,frameCapacity:AVAudioFrameCount(frames))!
+    pcm.frameLength = pcm.frameCapacity
+    for i in 0..<frames {
+        let value = Float(sin(Double(i) * 2 * .pi * 300 / format.sampleRate)) * 0.45
+        if let data = pcm.floatChannelData {
+            data[0][i] = value
+            if format.channelCount > 1 { data[1][i] = value * 0.5 }
+        } else {
+            pcm.int16ChannelData![0][i] = Int16(value * 32767)
+        }
+    }
+    var result: CMSampleBuffer?
+    guard CMAudioSampleBufferCreateWithPacketDescriptions(allocator:nil,dataBuffer:nil,dataReady:false,
+            makeDataReadyCallback:nil,refcon:nil,formatDescription:format.formatDescription,
+            sampleCount:frames,presentationTimeStamp:.zero,packetDescriptions:nil,sampleBufferOut:&result) == noErr,
+          let result, CMSampleBufferSetDataBufferFromAudioBufferList(result,blockBufferAllocator:nil,
+            blockBufferMemoryAllocator:nil,flags:0,bufferList:pcm.audioBufferList) == noErr,
+          CMSampleBufferSetDataReady(result) == noErr else { throw AudioIssue.format }
+    return result
+}
+
+@MainActor private func speechChecks(_ root: URL) async throws {
+    step("Safari and microphone PCM, segmentation, WAV and Meet boundaries")
+    let converter = SpeechPCM()
+    for format in [AVAudioFormat(standardFormatWithSampleRate:16_000,channels:1)!,
+                   AVAudioFormat(standardFormatWithSampleRate:48_000,channels:1)!,
+                   AVAudioFormat(standardFormatWithSampleRate:48_000,channels:2)!,
+                   AVAudioFormat(commonFormat:.pcmFormatInt16,sampleRate:44_100,channels:1,interleaved:true)!] {
+        let input = try audioFixture(format,frames:Int(format.sampleRate)/100)
+        var frames = [Float]()
+        for _ in 0..<100 { frames += try converter.read(input) }
+        check((15_850...16_050).contains(frames.count),"one second of device audio becomes 16 kHz mono")
+        check(frames.max()! > 0.12 && frames.min()! < -0.12,"conversion retains nonzero audio")
+    }
+    let now = Date(timeIntervalSince1970:1730100100)
+    let tone = [Float](repeating:0.15,count:8_000)
+    let native = AVAudioPCMBuffer(pcmFormat:AVAudioFormat(standardFormatWithSampleRate:48_000,channels:1)!,frameCapacity:4800)!
+    native.frameLength = 4800
+    for i in 0..<4800 { native.floatChannelData![0][i] = sin(Float(i) * 0.1) * 0.2 }
+    // AVAudioConverter primes the resampler and emits uneven frame counts.
+    // Check the stream, including its first buffer, over ten seconds.
+    let microphone = SpeechPCM()
+    var tapCount = 0, peak: Float = 0
+    for _ in 0..<100 {
+        let tap = try microphone.read(native)
+        tapCount += tap.count
+        peak = max(peak,tap.max() ?? 0)
+    }
+    check(abs(tapCount - 160_000) < 320 && peak > 0.18,"mono microphone tap tracks ten seconds within one speech frame")
+    let silence = [Float](repeating:0,count:16_000)
+    var weak = SpeechCuts(.microphone)
+    let micNoise = [Float](repeating:0.000015,count:16_000)
+    let faint = tone.map { $0 / 500 }
+    check(weak.add(micNoise,at:now).isEmpty && weak.finish() == nil,"low-level room noise never queues a request")
+    let soft = weak.add(micNoise + faint + micNoise,at:now)
+    check(soft.count == 1 && soft[0].recognitionSamples.max()! > 0.05 && soft[0].samples.max()! < 0.001,
+          "faint speech survives and receives local gain only at recognition")
+    var cuts = SpeechCuts(.safari)
+    check(cuts.add(silence,at:now).isEmpty && cuts.finish() == nil,"silence never queues recognition")
+    var clips = [SpeechClip]()
+    let data = silence + tone + silence + tone
+    for offset in stride(from:0,to:data.count,by:397) {
+        clips += cuts.add(Array(data[offset..<min(data.count,offset+397)]),at:now.addingTimeInterval(Double(offset)/16000))
+    }
+    check(clips.count == 1,"a natural break produces one segment, independent of input frame size")
+    let last = cuts.finish()!
+    check(last.track == .safari && last.start == now.addingTimeInterval(2.3) && last.end == now.addingTimeInterval(3),
+          "pre-roll, timestamps and last words on Finish")
+    check(cuts.finish() == nil,"cannot flush the same speech twice")
+    let wav = last.wave
+    check(wav.count == 44+2*last.samples.count && wav.prefix(4) == Data("RIFF".utf8) &&
+        wav[8..<12] == Data("WAVE".utf8) && Array(wav[24..<28]) == [128,62,0,0] && Array(wav[22..<24]) == [1,0],
+        "mono 16 kHz WAV payload for local stdin")
+    check(last.entry("[BLANK_AUDIO]",session:UUID(),engine:.whisper) == nil &&
+        last.entry("password=private",session:UUID(),engine:.whisper) == nil,"blank markers and suspect text withheld")
+    let continuous = cuts.add([Float](repeating:0.1,count:16_000*30),at:now)
+    check(continuous.count == 2 && continuous.allSatisfy { $0.samples.count == 14*16_000 } &&
+          cuts.finish()?.samples.count == 2*16_000,"long monologues split with no lost samples")
+    check(MeetState.action("Turn off microphone (⌘ + d)") == .mute &&
+          MeetState.action("Turn on microphone") == .unmute && MeetState.action("Leave call") == .leave &&
+          MeetState.action("Mute everyone") == nil && MeetState.action("Mute") == nil,"explicit Meet actions only")
+    check(MeetState.callID(URL(string:"https://meet.google.com/abc-defg-hij?authuser=0")) == "/abc-defg-hij" &&
+          MeetState.callID(URL(string:"https://meet.google.com.fake/abc-defg-hij")) == nil &&
+          MeetState.callID(URL(string:"http://meet.google.com/abc-defg-hij")) == nil &&
+          MeetState.callID(URL(string:"https://meet.google.com/landing")) == nil,"exact Meet origin and meeting path")
+    let open = MeetState(call:"synthetic-a",unmuted:true)
+    let muted = MeetState(call:"synthetic-a",unmuted:false)
+    let other = MeetState(call:"synthetic-b",unmuted:true)
+    func block(_ track:AudioOrigin.Track,_ seconds:Double = 0,_ samples:[Float]? = nil) -> AudioBlock {
+        AudioBlock(track:track,time:now.addingTimeInterval(seconds),samples:samples ?? tone)
+    }
+    var gate = MeetGate(open,at:now)
+    gate.hold(block(.microphone)); gate.hold(block(.safari))
+    try check(gate.confirm(muted,at:now.addingTimeInterval(0.6)).map(\.track) == [.safari],"discard local speech crossing mute")
+    gate.hold(block(.microphone,0.6))
+    try check(gate.confirm(open,at:now.addingTimeInterval(1.2)).isEmpty,"muted room audio never queued")
+    gate.hold(block(.microphone,1.19))
+    gate.hold(block(.safari,1.19))
+    try check(gate.confirm(open,at:now.addingTimeInterval(1.5)).map(\.track) == [.safari],
+              "a packet starting before unmute must be dropped only on the mic")
+    gate.hold(block(.microphone,1.49))
+    gate.hold(block(.safari,1.49))
+    try check(gate.confirm(open,at:now.addingTimeInterval(1.8)).count == 2,
+              "a continuous stream loses no packets across healthy control checks")
+    let dual = AudioSession(.meet)
+    dual.simulate(at:now,meeting:open)
+    var completed = [AudioOrigin.Track]()
+    var didEnd = false
+    dual.simulatedDecoder = { clip,done in completed.append(clip.track); done(.success("Checked.")) }
+    dual.ended = { _ in didEnd = true }
+    dual.receive(block(.safari)); dual.receive(block(.microphone))
+    dual.confirmMeet(open,at:now.addingTimeInterval(0.6))
+    dual.finish()
+    check(completed == [.safari,.microphone] && didEnd,"Finish drains both tracks even with immediate results")
+    for after in [nil,other,open] {
+        var gate = MeetGate(open,at:now)
+        gate.hold(block(.safari))
+        do {
+            _ = try gate.confirm(after,at:now.addingTimeInterval(after == open ? 2.5 : 0.4))
+            check(false,"missing, changed and stale call must fail closed")
+        } catch { check(error is AudioIssue,"missing, changed and stale call fail closed") }
+    }
+
+    step("Manual opt-in, separate tracks, delayed results, interruptions, review and JSONL")
+    let base = root.appendingPathComponent("audio-project")
+    let r = Recorder(options:Options(),base:base,simulated:true)
+    r.appear()
+    r.policy.apps = [:]; r.policy.domains = []; r.policy.tools = []; r.policy.docs = false
+    r.policy.vision = false; r.policy.slackWeb = false
+    check(!r.mayStart,"empty scope cannot start")
+    r.policy.manualAudio = true
+    check(r.mayStart && r.missingAccess.isEmpty,"audio-only project without opening input or prompting for writing permissions")
+    r.confirmSetup()
+    check(r.live && r.canTranscribe && r.audio == nil,"project start is not microphone consent")
+    r.startAudio(.voice,consent:false)
+    check(r.audio == nil,"each audio session requires consent")
+    r.startAudio(.meet,consent:true)
+    let call = r.audio!
+    call.simulate(at:now,meeting:open)
+    call.simulatedDecoder = { clip,done in done(.success(clip.track == .safari ? "Remote question." : "A voice nearby.")) }
+    r.startAudio(.voice,consent:true)
+    check(r.audio === call && !r.canExport && !r.finishExport(to:root.appendingPathComponent("too-early")),"one live session and no partial export")
+    call.receive(block(.safari)); call.receive(block(.microphone))
+    call.confirmMeet(open,at:now.addingTimeInterval(0.6))
+    call.receive(block(.microphone,0.6)); call.receive(block(.safari,0.6))
+    call.confirmMeet(muted,at:now.addingTimeInterval(1.1))
+    call.confirmMeet(nil,at:now.addingTimeInterval(1.3))
+    check(r.audio == nil && r.entries.count == 2 && r.included.isEmpty,"lost controls end recording and hold both segments for review")
+    check(Set(r.entries.compactMap { $0.audio?.session }) == [call.id] &&
+          Set(r.entries.compactMap { $0.audio?.track }) == [.microphone,.safari],"local session and separate origin tracks")
+    check(r.entries.first(where:{ $0.audio?.track == .microphone })?.updatedAt == now.addingTimeInterval(0.5),
+          "no room audio from muted interval")
+    check(r.reviewRecords.allSatisfy { $0.kind == .speech && $0.quality.tier == .review && $0.quality.flags.contains(.speechEstimate) },
+          "speech is never a draft, reply or submitted human prompt")
+    try render(r,"audio-project")
+    let restored = Recorder(options:Options(),base:base,simulated:true)
+    check(restored.entries.count == 2 && restored.included.isEmpty && restored.audio == nil,"exclusions persist without restoring audio")
+    var resolve: ((Result<String,AudioIssue>) -> Void)?
+    r.startAudio(.safari,consent:true)
+    let playback = r.audio!
+    playback.simulate(at:now)
+    playback.simulatedDecoder = { clip,done in check(clip.track == .safari,"playback rejects mic samples"); resolve = done }
+    playback.receive(block(.microphone))
+    playback.receive(block(.safari))
+    playback.finish()
+    check(playback.finishing && resolve != nil && r.audio != nil,"finish drains accepted samples")
+    resolve?(.success("Last line."))
+    check(r.entries.count == 3 && r.audio == nil,"last partial clip saved once")
+    for action in ["pause","sleep","switch","stop","configure","quit"] {
+        r.startAudio(.voice,consent:true)
+        let voice = r.audio!
+        voice.simulate(at:now)
+        resolve = nil
+        voice.simulatedDecoder = { _,done in resolve = done }
+        voice.receive(block(.safari))
+        voice.receive(block(.microphone,0,tone + silence))
+        check(resolve != nil,"queued synthetic voice")
+        switch action {
+        case "pause": r.pause(); r.start()
+        case "sleep": r.interruption(.sleep,began:true); r.interruption(.sleep,began:false)
+        case "switch": r.interruption(.switched,began:true); r.interruption(.switched,began:false)
+        case "stop": r.stop(); r.start()
+        case "configure": r.configure(); r.cancelSetup()
+        default: r.closeForExit(); r.start()
+        }
+        resolve?(.success("Do not save this late response."))
+        check(r.live && r.audio == nil && r.entries.count == 3,"\(action) cancels queued audio and cannot restore a session")
+    }
+    let target = root.appendingPathComponent("audio.jsonl")
+    check(!r.finishExport(to:target),"transcripts excluded by default")
+    let safari = r.entries.first { $0.text == "Remote question." }!
+    r.setIncluded(safari.id,true)
+    check(r.finishExport(to:target),"explicitly reviewed transcript exports")
+    let dataOut = try Data(contentsOf:target)
+    let fields = try JSONSerialization.jsonObject(with:dataOut) as! [String:Any]
+    let audio = fields["audio"] as? [String:Any]
+    check(fields["kind"] as? String == "speech_transcript" && fields["role"] == nil &&
+          fields["submissionConfirmed"] as? Bool == false && fields["text"] as? String == "Remote question." &&
+          audio?["track"] as? String == "safari" && audio?["engine"] as? String == "apple_on_device",
+          "export makes no speaker, author or submission claims")
+    let text = String(decoding:dataOut,as:UTF8.self)
+    check(!text.contains("synthetic-a") && !text.contains("nearby") && !text.contains("samples") && !text.contains("Last line"),
+          "no meeting identifier, raw audio or excluded text in JSONL")
+    let vault = try ProjectStore(root:base).vault(for:r.project!)
+    let files = try FileManager.default.contentsOfDirectory(at:vault.directory,includingPropertiesForKeys:nil)
+    check(files.count == 3 && files.allSatisfy { $0.pathExtension == "json" },"only text entries saved")
+    r.startAudio(.voice,consent:true)
+    check(r.audio == nil,"no post-export recording")
+}
+
+// With ./setup-audio, exercise the real recognizer and Swift process pipes,
+// using whisper.cpp's public sample. No microphone, screen or project access.
+@MainActor private func localWhisperCheck(_ root: URL) async throws {
+    let folder = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("build/audio-engine")
+    guard FileManager.default.fileExists(atPath:folder.path) else {
+        print("   Real Whisper check skipped (run ./setup-audio to enable).")
+        return
+    }
+    step("Real Whisper recognition through the Safari and microphone paths")
+    let source = try AVAudioFile(forReading:folder.appendingPathComponent("jfk.wav"))
+    check(source.processingFormat.sampleRate == 16000 && source.processingFormat.channelCount == 1,"speech test format")
+    let buf = AVAudioPCMBuffer(pcmFormat:source.processingFormat,frameCapacity:AVAudioFrameCount(source.length))!
+    try source.read(into:buf)
+    let samples = Array(UnsafeBufferPointer(start:buf.floatChannelData![0],count:Int(buf.frameLength)))
+    let r = Recorder(options:Options(),base:root.appendingPathComponent("speech-integration"),simulated:true)
+    r.appear()
+    r.policy = Options(["--prompts-only"]).policy
+    r.policy.tools = []; r.policy.manualAudio = true
+    r.confirmSetup()
+    let time = Date()
+    let joined = MeetState(call:"local-fixture",unmuted:true)
+    r.startAudio(.meet,consent:true)
+    let call = r.audio!
+    call.simulate(at:time,meeting:joined)
+    call.useTestEngine(folder)
+    for offset in stride(from:0,to:samples.count,by:4800) {
+        let t = time.addingTimeInterval(Double(offset)/16000)
+        let part = Array(samples[offset..<min(offset+4800,samples.count)])
+        // Switch tracks at the pause. Attenuate the microphone by 40 dB.
+        call.receive(AudioBlock(track:offset < 48000 ? .safari : .microphone,time:t,
+                               samples:offset < 48000 ? part : part.map { $0 * 0.01 }))
+        call.confirmMeet(joined,at:time.addingTimeInterval(Double(offset+4800)/16000))
+    }
+    call.finish()
+    let deadline = Date().addingTimeInterval(25)
+    while r.audio != nil && Date() < deadline { try await Task.sleep(for:.milliseconds(40)) }
+    check(r.audio == nil && r.entries.count >= 2 && r.included.isEmpty,"real recognizer drains, default exclusion applies")
+    let playback = r.entries.reversed().filter { $0.audio?.track == .safari }.map(\.text).joined(separator:" ").lowercased()
+    let mic = r.entries.reversed().filter { $0.audio?.track == .microphone }.map(\.text).joined(separator:" ").lowercased()
+    check(playback.contains("fellow americans") && mic.contains("your country") &&
+          !mic.contains("fellow americans") && !playback.contains("your country"),"recover distinct phrases in the correct tracks")
+    check(r.entries.allSatisfy { $0.audio?.engine == .whisper && $0.audio?.session == call.id },"Whisper and session metadata survive")
+    print("   Real speech · Safari \(playback.debugDescription) · Mic \(mic.debugDescription) · \(String(format:"%.2f",Date().timeIntervalSince(time)))s")
+    r.reviewing = true
+    try render(r,"audio-review")
+    r.select([])
+    let output = root.appendingPathComponent("speech-export.jsonl")
+    check(r.finishExport(to:output),"real speech in project export")
+    if let raw = try? Data(contentsOf:output) {
+        let rows = raw.split(separator:10)
+        check(rows.count == r.entries.count && rows.allSatisfy { String(decoding:$0,as:UTF8.self).contains("whisper_base_en") },
+              "all real speech records export once")
+    }
+}
+
+@MainActor private func earlierChatHistory(_ root: URL) throws {
+    step("Opt-in ChatGPT context in an anchored desktop panel, local archive, review and export")
+    let base = root.appendingPathComponent("earlier")
+    let r = Recorder(options:Options(["--show"]),base:base,simulated:true)
+    r.appear(); r.simulateAccess(true,screen:false)
+    r.policy.apps = [Policy.codexID:Policy.chatName]; r.policy.tools = []
+    r.policy.docs = false; r.policy.slackWeb = false; r.policy.replyScope = .withChatGPT
+    check(!r.policy.readEarlierChatGPT,"a live reply opt-in never backfills a chat by itself")
+    r.policy.earlierChatGPT = true
+    try render(r,"history-setup")
+    r.confirmSetup()
+    let frame = CGRect(x:0,y:0,width:900,height:700)
+    let page = ReplyFixture("AXWebArea",frame)
+    let window = AXUIElementCreateApplication(9627)
+    let editor = ReplyFixture("AXTextArea",CGRect(x:270,y:600,width:540,height:40))
+    let key = FieldID(pid:9530,field:editor.identity,context:Policy.codexID,
+        composer:ComposerLocation(window:window,role:"AXTextArea",identifier:"editor",bounds:editor.chatBounds))
+    let panel = ReplyFixture("AXGroup",CGRect(x:250,y:60,width:600,height:520))
+    func heading(_ t: String) -> ReplyFixture { ReplyFixture("AXHeading",nil,t) }
+    func label(_ t: String) -> ReplyFixture { ReplyFixture("AXStaticText",nil,t) }
+    func button(_ name: String) -> ReplyFixture {
+        let n = ReplyFixture("AXButton"); n.label = name; return n
+    }
+    let question = "How does this violet kite respond to a crosswind?"
+    let answer = "It turns toward the wind."
+    let sent = label(question)
+    let before = "What color is the kite?", previous = "It is violet."
+    let untrusted = label("Private sidebar")
+    let sidebar = ReplyFixture("AXGroup")
+    sidebar.traits?.subrole = "AXLandmarkNavigation"; sidebar.childrenInChat = [untrusted]
+    panel.childrenInChat = [sidebar,heading("You said:"),label(before),button("Copy message"),
+        heading("ChatGPT said:"),label(previous),button("Copy response"),
+        heading("You said:"),sent,button("Copy message"),heading("ChatGPT said:"),label(answer),button("Copy response")]
+    page.childrenInChat = [panel,editor]
+    let link = WorkTranscript(page:page.identity,region:panel.identity,bubble:sent.identity,column:frame,semanticList:false)
+    let slice = DDVisibleSlice(node:panel,clip:frame,mounted:true)
+    let history = ChatScan.earlier(slice,anchor:link,prompt:question,deadline:Date().addingTimeInterval(3))
+    check(history == [ChatHistoryTurn(prompt:before,answer:previous)] && untrusted.reads == 0,
+          "desktop history begins at the same verified prompt, excludes the live reply and ignores navigation")
+    check(ChatScan.earlier(slice,anchor:link,prompt:before,deadline:Date().addingTimeInterval(3)).isEmpty,
+          "a changed prompt blocks all historical text")
+    for value in ["",question,""] { r.observe(.field(key,Policy.chatName,snap(value),true)) }
+    let id = r.entries.first!.id
+    let now = Date()
+    for t in [0.5,1.0,3.0] {
+        var sample = DesktopReplySample(t<1 ? .streaming : .checking,user:sent.identity,answer:t<1 ? nil : answer,route:"local")
+        sample.wholeUserBubble = true; sample.stopControl = t<1; sample.transcript = link
+        r.acceptPendingReply(sample,key:key,expected:id,now:now.addingTimeInterval(t))
+    }
+    let pairs = RecordedChat.pairs(r.entries,excluding:r.excluded)
+    guard let pair = pairs.first else { check(false,"fixture should produce a live anchor"); return }
+    let only = RecordedChat(prompt:pair.prompt,answer:nil)
+    let original = panel.childrenInChat
+    let visit = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:nil)
+    check(visit.outcome == .matched && visit.batch?.turns == history && visit.completed == 2 && untrusted.reads == 0,
+          "opening a recorded chat without sending another prompt discovers its history")
+    let idle = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:visit.mark)
+    check(idle.outcome == .unchanged,"an unchanged pane skips the second history read")
+    page.pageURL = URL(string:"app://-/index.html#/c/elsewhere")
+    panel.childrenInChat = [heading("You said:"),label("A different question"),button("Copy message"),
+        heading("ChatGPT said:"),label("Unrelated"),button("Copy response")]
+    let other = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:visit.mark)
+    check(other.outcome == .unmatched && other.batch == nil,"switching chats in the same window cannot borrow the last anchor")
+    page.pageURL = nil
+    let later = "Does the kite rise?", last = "Yes, it rises."
+    panel.childrenInChat = [sidebar,heading("You said:"),label(before),button("Copy message"),
+        heading("ChatGPT said:"),label("I will check."),label("Read files"),
+        heading("ChatGPT said:"),label(previous),heading("You said:"),sent,button("Copy message"),
+        heading("ChatGPT said:"),label(answer),heading("You said:"),label(later),button("Copy message"),
+        heading("ChatGPT said:"),label(last),button("Copy response")]
+    let loaded = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:other.mark)
+    if let context = loaded.batch {
+        let result = ChatHistoryPlan(context,project:r.project!,entries:r.entries,excluding:[],now:now)
+        let updated = Dictionary(uniqueKeysWithValues:result.revised.map{ ($0.id,$0) })
+        let newest = r.entries.map{ updated[$0.id] ?? $0 } + result.added
+        let ordered = WritingRecord.group(newest).reversed().map(\.preview)
+        check(ordered == [before,previous,question,answer,later,last] && result.added.allSatisfy(\.valid),
+              "older answers without hover controls and later completed turns surround the matched pair in order")
+        check(result.added.first{$0.text == previous}?.progressMessages == ["I will check."],
+              "a completed historical answer keeps the updates above its activity label")
+        check(ChatHistoryPlan(context,project:r.project!,entries:newest,excluding:[],now:now).added.isEmpty,
+              "reopening a second time cannot duplicate context on either side of a recorded exchange")
+    } else { check(false,"a following user can delimit an older completed exchange") }
+    let streaming = ChatScan.history([slice],page:page.identity,stop:true,deadline:Date().addingTimeInterval(3))
+    check(streaming.rows.map(\.prompt) == [before,question],"the newest streaming answer never enters history")
+    if let reopened = ChatHistoryBatch.opened(streaming.rows,pairs:[only]) {
+        let recovered = ChatHistoryPlan(reopened,project:r.project!,entries:[pair.prompt],excluding:[],now:now)
+        check(recovered.added.contains{$0.replyTo == id && $0.text == answer},
+              "a unique distinctive submitted prompt recovers its missing reply on reopening")
+    } else { check(false,"a unique distinctive prompt can anchor an open chat") }
+    let short = Entry(id:UUID(),source:Policy.chatName,method:.field,startedAt:now,updatedAt:now,fragments:["test!"],edit:pair.prompt.edit)
+    check(ChatHistoryBatch.opened([ChatHistoryTurn(prompt:"test!",answer:"OK")],pairs:[RecordedChat(prompt:short,answer:nil)]) == nil &&
+          ChatHistoryBatch.opened(streaming.rows+streaming.rows,pairs:pairs) == nil,
+          "short unanswered prompts and repeated exchanges cannot identify a conversation")
+    let generic = ChatHistoryBatch(anchor:pair,turns:[ChatHistoryTurn(prompt:"test!",answer:"OK")],via:.desktop)
+    let detached = ChatHistoryPlan(generic,project:r.project!,entries:r.entries+[short],excluding:[],now:now)
+    check(detached.added.map(\.text) == ["test!","OK"] && detached.added.last?.replyTo == detached.added.first?.id &&
+          detached.added.first?.id != short.id &&
+          ChatHistoryPlan(generic,project:r.project!,entries:r.entries+[short],excluding:[short.id],now:now).added.isEmpty,
+          "a separate confirmed anchor preserves a short turn without falsely linking it to an unrelated or excluded draft")
+    panel.childrenInChat = original
+    let older = ChatHistoryTurn(prompt:question,answer:answer,askedAt:pair.prompt.updatedAt)
+    let overlap = ChatHistoryTurn(prompt:"Which wind makes a paper kite fly over the hill?",answer:"A steady southerly breeze.")
+    let firstTurn = ChatHistoryTurn(prompt:"Where do we meet?",answer:"Near the old oak tree.")
+    func elements(_ t:ChatHistoryTurn) -> [ReplyFixture] {
+        var items = [heading("You said:"),label(t.prompt),button("Copy message")]
+        if let body = t.answer { items += [heading("ChatGPT said:"),label(body),button("Copy response")] }
+        return items
+    }
+    let rows = ReplyFixture("AXList",panel.chatBounds)
+    let shown = elements(overlap)+elements(older)
+    rows.childrenInChat = shown
+    rows.historyItems = elements(firstTurn)+shown
+    panel.childrenInChat = [sidebar,rows]
+    let allRows = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:nil)
+    check(allRows.batch?.turns == [firstTurn,overlap] && allRows.completed == 3,
+          "history can recover additional offscreen list rows without doubling the visible subset")
+    rows.historyItems = nil
+    let bottom = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:nil)
+    rows.childrenInChat = elements(firstTurn)+elements(overlap)
+    let top = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:bottom.mark)
+    check(top.extended && top.batch?.turns == [firstTurn,overlap] && top.linked == 3,
+          "an overlapping page can reveal older turns after the recorded pair leaves the mounted list")
+    let back = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:top.mark)
+    check(back.outcome == .unchanged && back.mark?.context?.turns.count == 2,
+          "the unchanged page retains the in-memory chain without re-reading text")
+    page.pageURL = URL(string:"app://-/index.html#/c/elsewhere")
+    let wrong = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:bottom.mark)
+    check(wrong.batch == nil && !wrong.extended,"another route cannot inherit continuity even via a common exchange")
+    page.pageURL = nil
+    check(bottom.batch?.extending([firstTurn,overlap,overlap],pairs:pairs) == nil &&
+          bottom.batch?.extending([firstTurn,overlap],pairs:[]) == nil,
+          "ambiguous page alignment and an excluded anchor both terminate the chain")
+    let busy = button("Stop working")
+    page.childrenInChat = [panel,editor,busy]
+    rows.childrenInChat = elements(firstTurn)+elements(older)+elements(overlap)
+    let during = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:nil)
+    check(during.generating && during.batch?.turns == [firstTurn] && during.batch?.following.isEmpty == true,
+          "an active agent hides only the newest turn from a history scan")
+    page.childrenInChat = [panel,editor]
+    let separateControls = [heading("You said:"),label(before),button("Copy message"),
+        heading("ChatGPT said:"),label("Checking the color."),button("Copy message"),
+        heading("ChatGPT said:"),label(previous),button("Copy message")]
+    rows.childrenInChat = separateControls + elements(ChatHistoryTurn(prompt:"One more detail",answer:nil)) + elements(older)
+    let bounded = WorkConversation.opened(editor,window:window,frame:frame,pairs:pairs,previous:nil)
+    check(bounded.batch?.turns == [ChatHistoryTurn(prompt:before,answer:previous,updates:["Checking the color."]),
+                                    ChatHistoryTurn(prompt:"One more detail",answer:nil)],
+          "separate actions on older public updates and a prompt without a final remain distinct")
+    panel.childrenInChat = original
+    let full = ChatHistoryBatch(anchor:only,turns:history,via:.export,matched:older)
+    let plan = ChatHistoryPlan(full,project:r.project!,entries:[pair.prompt],excluding:[],now:now)
+    let ordered = WritingRecord.group(plan.revised+plan.added).reversed().map(\.preview)
+    check(ordered == [before,previous,question,answer] && plan.added.contains{$0.replyTo == id && $0.text == answer},
+          "an archive with a unique timed prompt recovers its missing reply in chronological order")
+    let unchecked = Set(plan.added.map(\.id))
+    let reloaded = plan.revised + plan.added
+    let reopenedPairs = RecordedChat.pairs(reloaded,excluding:unchecked,allowMissing:true)
+    if let reopen = ChatHistoryBatch.opened([firstTurn]+history+[older],pairs:reopenedPairs) {
+        let more = ChatHistoryPlan(reopen,project:r.project!,entries:reloaded,excluding:unchecked,now:now)
+        check(more.added.count == 2 && more.added.first?.text == firstTurn.prompt && !more.added.contains{$0.replyTo == id},
+              "a selected prompt still loads earlier pages after its recovered reply was excluded by default")
+    } else { check(false,"recovered text need not be included for the next scan") }
+    let longChat = (0..<100).map { index in
+        ChatHistoryTurn(prompt:"Question about the winds on day \(index)",answer:"The kite flew for \(index) minutes.")
+    }
+    var pageBatch = ChatHistoryBatch.opened(Array(longChat.suffix(6))+[older],pairs:pairs)
+    for start in stride(from:90,through:0,by:-5) {
+        pageBatch = pageBatch?.extending(Array(longChat[start..<(start+6)]),pairs:pairs)
+    }
+    check(pageBatch?.turns == longChat,"one hundred earlier exchanges reconstruct in order from overlapping six-turn pages")
+    if let pageBatch {
+        let longPlan = ChatHistoryPlan(pageBatch,project:r.project!,entries:r.entries,excluding:[],now:now)
+        let changes = Dictionary(uniqueKeysWithValues:longPlan.revised.map{ ($0.id,$0) })
+        let stored = r.entries.map{ changes[$0.id] ?? $0 }+longPlan.added
+        let projection = WritingRecord.transcripts(WritingRecord.group(stored))
+        check(projection.count == 1 && projection.first?.replyCount == 101 &&
+              projection.first?.turns.map{$0.records[0].preview} == longChat.map(\.prompt)+[question] &&
+              ChatHistoryPlan(pageBatch,project:r.project!,entries:stored,excluding:Set(longPlan.added.map(\.id)),now:now).added.isEmpty,
+              "all historical pairs appear once after storage and another visit")
+    }
+    var off = full
+    off.matched?.askedAt = pair.prompt.updatedAt.addingTimeInterval(180)
+    check(ChatHistoryPlan(off,project:r.project!,entries:[pair.prompt],excluding:[],now:now).added.isEmpty,
+          "a prompt without a saved reply cannot match another time or conversation")
+    check(RecordedChat.pairs(r.entries,excluding:[pair.answer!.id],allowMissing:true).isEmpty,
+          "an excluded reply does not turn a pair into an eligible unmatched prompt")
+    let batch = ChatHistoryBatch(anchor:pair,turns:history,via:.desktop)
+    r.setIncluded(id,false)
+    check(r.acceptHistory(batch) == 0,"an excluded anchor blocks the whole read")
+    r.setIncluded(id,true)
+    check(r.acceptHistory(batch) == 2 && r.acceptHistory(batch) == 0,"older pair added exactly once")
+    check(r.exportRecords.count == 2 && r.reviewRecords.count == 4,"history is reviewable but begins excluded")
+    r.reviewing = true
+    try render(r,"history-review")
+    let chats = r.transcripts
+    check(chats.count == 1 && chats[0].replyCount == 2 &&
+          chats[0].turns.flatMap(\.records).map(\.preview) == [before,previous,question,answer],
+          "the transcript automatically shows previously stored and unchecked historical pairs in chronological order")
+    r.reviewingTranscripts = true
+    try render(r,"agent-transcript")
+    if let chat = r.entries.first(where:{$0.id == id})?.conversationId {
+        r.requestOlderPages(chat)
+        check(r.pagingChat == chat,"paging is explicitly initiated for the chosen conversation")
+        r.cancelOlderPages()
+        check(r.pagingChat == nil,"a pending page scan cancels without scrolling")
+    }
+    r.reviewingTranscripts = false
+
+    typealias Object = [String:Any]
+    func node(_ parent: String?, _ role: String, _ text: String, hidden: Bool = false) -> Object {
+        ["parent":parent as Any? ?? NSNull(),"message":["author":["role":role],
+         "content":["content_type":"text","parts":[text]],"metadata":["is_visually_hidden_from_conversation":hidden]] as Object]
+    }
+    func message(_ parent:String,_ channel:String,_ recipient:String,_ text:String) -> Object {
+        var item = node(parent,"assistant",text)
+        var body = item["message"] as! Object
+        body["channel"] = channel
+        body["recipient"] = recipient
+        item["message"] = body
+        return item
+    }
+    let mixed: Object = ["u":node(nil,"user",before),
+        "a":message("u","commentary","all","Let me check."),
+        "b":message("a","commentary","tool","Not public"),
+        "c":message("b","analysis","all","Not public either"),
+        "d":message("c","commentary","all","I found it."),
+        "e":message("d","final","all",previous)]
+    let visible = ChatGPTArchive.turns(["current_node":"e","mapping":mixed])
+    check(visible == [ChatHistoryTurn(prompt:before,answer:previous,updates:["Let me check.","I found it."])],
+          "an export preserves only public assistant updates in order before the final answer")
+    let oldest = "Where is the {\"test\"} kite? 🪁"
+    let mapping: Object = ["u":node(nil,"user",oldest),"s":node("u","system","Not a message"),
+        "hidden":node("s","assistant","Not visible",hidden:true),"tool":node("hidden","tool","Tool output"),
+        "a":node("tool","assistant","On the beach."),"edit":node("u","assistant","Abandoned branch"),
+        "b":node("a","user",before),"c":node("b","assistant",previous),
+        "d":node("c","user",question),"e":node("d","assistant",answer),
+        "f":node("e","user","Future message")]
+    let example: Object = ["current_node":"f","mapping":mapping]
+    var extended = mapping
+    extended["g"] = node("f","assistant","Follow-up answer")
+    let extendedFile = root.appendingPathComponent("conversations-002.json")
+    try JSONSerialization.data(withJSONObject:[["current_node":"g","mapping":extended] as Object]).write(to:extendedFile)
+    let after = try ChatGPTArchive.read([extendedFile],pairs:pairs)
+    if let file = after.first {
+        let capture = ChatHistoryPlan(file,project:r.project!,entries:r.entries,excluding:r.excluded,now:now)
+        check(file.following == [ChatHistoryTurn(prompt:"Future message",answer:"Follow-up answer")] &&
+              capture.added.filter{ ($0.history?.offset ?? -1) > 1 }.map(\.text) == ["Future message","Follow-up answer"] &&
+              capture.added.allSatisfy(\.valid),"an export also restores completed turns following the last project match")
+    } else { check(false,"the active export branch includes later answers") }
+    let unrelated: Object = ["current_node":"2","mapping":["1":node(nil,"user",question),"2":node("1","assistant","Different answer")]]
+    let shard = root.appendingPathComponent("conversations-001.json")
+    try JSONSerialization.data(withJSONObject:[unrelated,example]).write(to:shard)
+    let zip = root.appendingPathComponent("sample.zip")
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath:"/usr/bin/zip")
+    task.arguments = ["-jq",zip.path,shard.path]; try task.run(); task.waitUntilExit()
+    let files = try ChatGPTArchive.read([zip],pairs:pairs)
+    check(files.count == 1 && files[0].turns.map(\.prompt) == [oldest,before] &&
+          files[0].turns.compactMap(\.answer) == ["On the beach.",previous],
+          "ZIP keeps only the matched active path before the exchange, without tools or branches")
+    try check(ChatGPTArchive.read([shard,shard],pairs:pairs).isEmpty,"an ambiguous archive match fails closed")
+    if let file = files.first {
+        check(r.acceptHistory(file) == 2 && r.acceptHistory(file) == 0,"the archive fills only the desktop gap")
+        r.select([])
+        let expected = [oldest,"On the beach.",before,previous,question,answer]
+        check(r.exportRecords.reversed().map(\.preview) == expected,"JSONL places earlier context before the recorded turn")
+        let rows = try r.exportRecords.reversed().map { try JSONSerialization.jsonObject(with:JSONEncoder().encode($0)) as! Object }
+        check(Set(rows.compactMap{$0["conversationId"] as? String}).count == 1 && rows.count == 6 &&
+              rows.filter{$0["history"] != nil}.count == 4 && rows.compactMap{$0["replyTo"] as? String}.count == 3,
+              "earlier messages have provenance and retain the live pair's local conversation ID")
+        r.setIncluded(id,false)
+        check(r.exportRecords.isEmpty && r.included.isEmpty,"hiding the recorded exchange also hides its previous messages")
+        r.setIncluded(id,true)
+        let earlierID = r.entries.first{$0.text == oldest}!.id
+        r.remove(earlierID)
+        check(r.acceptHistory(file) == 0 && r.entries.count == 4,"a removed history pair stays deleted on another import")
+    }
+    r.pause()
+    check(r.acceptHistory(batch) == 0,"pause rejects pending context reads")
+    let restored = Recorder(options:Options(["--show"]),base:base,simulated:true)
+    restored.appear()
+    check(restored.reviewGroups.count == 2 && restored.entries.count == 4,"context survives a restart")
+    restored.remove(id)
+    check(restored.entries.isEmpty,"removing the recorded prompt removes its attached context as well")
 }

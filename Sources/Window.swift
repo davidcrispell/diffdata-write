@@ -30,25 +30,40 @@ private struct MainButtonStyle: ButtonStyle {
     }
 }
 
+enum InstalledBuild {
+    static var label: String {
+        guard let build = Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String else { return "Development build" }
+        return "Build " + build
+    }
+}
+
 struct Dashboard: View {
     @ObservedObject var r: Recorder
     let navigate: () -> Void
     @State private var addingSite = false
     @State private var site = ""
     @State private var deletion: UUID?
+    @State private var chosenTranscript: WritingRecord.Transcript.Key?
     @State private var resetSelection: [PermissionPlan.Step]?
 
     @Environment(\.dismissWindow) private var dismissWindow
     private var settingUp: Bool { r.configuring }
     private var newProject: Bool { r.project == nil || r.mode == .finished }
     private var startLabel: String {
-        if !r.repairSetup && newProject && r.promptsOnlyNow && r.policy.needsAccess && !r.policy.tools.isEmpty { return "Start with CLI prompts only" }
+        if !r.repairSetup && newProject && r.promptsOnlyNow && r.policy.needsAccess && !r.policy.tools.isEmpty {
+            if r.policy.manualAudio == true { return "Start without writing apps" }
+            return r.policy.collectReplies ? "Start with CLI prompts and replies" : "Start with CLI prompts only"
+        }
         return newProject ? "Start project" : "Save and resume"
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center) {
-                Text("DiffData Write").font(.system(size: 23, weight: .semibold)).tracking(-0.7)
+                VStack(alignment:.leading,spacing:2) {
+                    Text("DiffData Write").font(.system(size: 23, weight: .semibold)).tracking(-0.7)
+                    Text(InstalledBuild.label).font(.system(size:11,weight:.medium)).foregroundStyle(quiet)
+                        .accessibilityLabel("Installed " + InstalledBuild.label)
+                }
                 Spacer()
                 if settingUp {
                     Label("On this Mac", systemImage: "lock").foregroundStyle(quiet).font(.system(size: 12))
@@ -64,21 +79,38 @@ struct Dashboard: View {
                     .disabled(!r.canNavigate)
                     .help(r.diagnosticMode ? "Return without starting recording" :
                           r.live ? "Pause this project and open a separate capture test" :
-                          "Test Codex, Slack or Google Docs separately from your project")
+                          "Try one writing source separately from your project")
                 }
             }
             .padding(.bottom, 10)
             if let message = r.error { banner(message, color: .red) }
             if let warning = r.loginWarning { banner(warning, color: .orange) }
+            if let audio = r.audio {
+                VStack(alignment:.leading,spacing:5) {
+                    HStack {
+                        Label(audio.mode.rawValue,systemImage:"waveform.circle.fill").foregroundStyle(.red).fontWeight(.medium)
+                        Spacer()
+                        Button(audio.finishing ? "Finishing…" : "Finish transcription") { audio.finish() }.disabled(audio.finishing)
+                    }
+                    Text(r.audioStatus ?? "Preparing audio…").font(.callout).foregroundStyle(quiet)
+                    if let text = r.audioPreview { Text(verbatim:text).lineLimit(2).font(.callout) }
+                }.padding(12).background(.quaternary,in:RoundedRectangle(cornerRadius:10))
+            }
             if r.diagnosticMode { testPanel }
             else if settingUp { setup }
             else if r.reviewing {
                 HStack {
-                    Button { r.reviewing = false } label: { Label("Project", systemImage: "chevron.left") }.buttonStyle(.plain)
+                    Button { r.reviewing = false; r.reviewingTranscripts = false } label: { Label("Project", systemImage: "chevron.left") }.buttonStyle(.plain)
                     Spacer()
                     Text("\(r.reviewRecords.count) records  ·  \(r.included.count) of \(r.entries.count) observations selected").foregroundStyle(quiet)
                 }.padding(.vertical, 12)
-                review
+                if r.policy.readEarlierChatGPT || r.entries.contains(where:{ $0.method.isReply }) {
+                    Picker("Review",selection:$r.reviewingTranscripts) {
+                        Text("All records").tag(false)
+                        Text("Agent transcripts").tag(true)
+                    }.labelsHidden().pickerStyle(.segmented).padding(.bottom,6)
+                }
+                if r.reviewingTranscripts { transcriptReview } else { review }
             } else { project }
             Divider()
             if r.diagnosticMode { testFooter.padding(.top,14) }
@@ -91,6 +123,7 @@ struct Dashboard: View {
             if r.consumeQuietLaunch() { DispatchQueue.main.async { dismissWindow(id: "writing") } }
         }
         .disabled(r.restarting || r.refreshingAccess)
+        .sheet(isPresented:$r.showingAudioSetup) { AudioSetup(r:r) }
         .onChange(of: r.policy) { old,new in
             if new.docs && !old.docs { r.policy.vision = true }
             r.sourceSelectionChanged()
@@ -98,7 +131,13 @@ struct Dashboard: View {
         .alert("Remove this entry from this Mac?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } })) {
             Button("Cancel", role: .cancel) { deletion = nil }
             Button("Remove", role: .destructive) { if let id = deletion { r.remove(id) }; deletion = nil }
-        } message: { Text("Previously exported files will keep their copy.") }
+        } message: {
+            Text(deletion.map { id in r.entries.contains { $0.history?.before == id } } == true
+                 ? "This also removes the reply and earlier messages linked to this prompt. Previously exported files keep their copies."
+                 : deletion.map { id in r.entries.contains { $0.replyTo == id } } == true
+                 ? "This also removes the linked agent reply. Previously exported files keep their copies."
+                 : "Previously exported files will keep their copy.")
+        }
         .alert("Refresh access for DiffData Write?", isPresented:Binding(
             get:{ resetSelection != nil },set:{ if !$0 { resetSelection = nil } }),presenting:resetSelection) { steps in
             Button("Reset and reopen",role:.destructive) {
@@ -134,7 +173,10 @@ struct Dashboard: View {
         if r.policy.needsAccess {
             Divider().padding(.vertical, 13)
             heading("Permissions").padding(.bottom, 4)
-            grant(r.accessibilityName, purpose: "Accessibility for edits in selected app and web fields.", screen: false, allowed: r.access)
+            let visibleReplies = r.policy.readChatGPT || (r.policy.collectReplies && r.policy.claudeDesktop)
+            grant(r.accessibilityName, purpose: visibleReplies
+                  ? "Read selected writing fields and match visible desktop replies."
+                  : "Accessibility for edits in selected app and web fields.", screen: false, allowed: r.access)
             if r.policy.docs && r.policy.vision {
                 grant("Screen Recording", purpose: "Tests this window, then reads active Docs edits. No audio.", screen: true, allowed: r.screens)
                 if r.screens && r.access && r.docsCheck != .ready {
@@ -192,16 +234,16 @@ struct Dashboard: View {
             } else if r.live, r.diagnosticSource != .docs {
                 if let initial = r.trace?.initialCharacters {
                     if r.testChatReady && items.isEmpty {
-                        Label("Empty draft detected. Ready to type.",systemImage:"checkmark.circle")
+                        Label(r.diagnosticSource.isDocument ? "Empty document detected. Ready to type." : "Empty draft detected. Ready to type.",systemImage:"checkmark.circle")
                             .foregroundStyle(green)
                     } else if items.isEmpty && initial == 0 {
-                        Text("Waiting for a chat draft…").foregroundStyle(quiet)
+                        Text(r.diagnosticSource.isDocument ? "Waiting for the document body…" : "Waiting for a chat draft…").foregroundStyle(quiet)
                     } else {
                         Text(DiagnosticReport.baselineNote(initial)).font(.system(size:12))
                             .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
                     }
                 } else {
-                    Text("Waiting for a chat draft…").foregroundStyle(quiet)
+                    Text(r.diagnosticSource.isDocument ? "Waiting for the document body…" : "Waiting for a chat draft…").foregroundStyle(quiet)
                 }
             } else if items.isEmpty && r.live {
                 Text("Waiting for new writing…").foregroundStyle(quiet)
@@ -250,22 +292,25 @@ struct Dashboard: View {
                     if settingUp {
                         Picker("Source",selection:Binding(get:{r.diagnosticSource},set:r.selectTestSource)) {
                             ForEach(TestSource.allCases,id:\.self) { source in
-                                Text(source.rawValue).tag(source)
+                                Text(source.title).tag(source)
                             }
-                        }.labelsHidden().pickerStyle(.segmented).padding(.top,10)
+                        }.pickerStyle(.menu).frame(maxWidth:320).padding(.top,10)
                     }
-                    let chat = r.diagnosticSource == .codex ? "Codex" : "Slack"
+                    let source = r.diagnosticSource
+                    let chat = source == .codex ? "Codex" : source.rawValue
                     if r.testKind == .free {
-                        let whereToWrite = r.diagnosticSource == .docs ? "a Google Doc" : "a " + chat + " desktop draft"
+                        let whereToWrite = source == .docs ? "a Google Doc" :
+                            source.isDocument ? source.rawValue : "a " + chat + " desktop draft"
                         Text((settingUp ? "Start the test, then write anything in " : "Write anything in ") + whereToWrite + ".")
                             .fixedSize(horizontal:false,vertical:true).padding(.top,18)
                         Text(r.diagnosticSource == .docs ?
                              "Give OCR a moment before and after typing. Estimates can include a collaborator’s edits." :
+                             source.isDocument ? "Click in the body of a blank document. Existing text stays out of the preview." :
                              "For a complete draft, focus an empty message box and wait for Ready to type. Sending is optional.")
                             .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true).padding(.top,6)
                     } else {
                         let destination = r.diagnosticSource == .docs ? "a blank Google Doc" :
-                            "an empty " + chat + " desktop draft"
+                            source.isDocument ? "a blank document in " + source.rawValue : "an empty " + chat + " desktop draft"
                         Text((settingUp ? "Start the test, then type this in " : "Type this in ") + destination + ".")
                             .fixedSize(horizontal:false,vertical:true).padding(.top,22)
                         Text(FixtureValue.phrase)
@@ -363,6 +408,56 @@ struct Dashboard: View {
         }
     }
 
+    private func replyLabel(_ scope: Policy.ReplyScope) -> String {
+        switch scope {
+        case .off: return "Off"
+        case .agents:
+            guard r.policy.chats else { return "On" }
+            return r.policy.claudeDesktop || r.policy.tools.contains(.claude) ? "Codex & Claude" : "Local Codex"
+        case .withChatGPT: return "Include ChatGPT desktop"
+        }
+    }
+    private var replyDetail: String {
+        let policy = r.policy
+        switch policy.replyScope {
+        case .off:
+            return policy.chats
+                ? "For Work Mode answers, choose Include ChatGPT desktop."
+                : "Save new prompts and drafts without agent replies."
+        case .agents:
+            let sources = policy.claudeDesktop
+                ? "Save replies from selected coding sessions and open Claude chats, including replies that finish while you use another app."
+                : "Save final replies from selected local coding sessions."
+            return policy.chats ? "Visible ChatGPT replies are off. " + sources : sources
+        case .withChatGPT:
+            return "Save replies with their prompts. Write checks open ChatGPT chats in the background and catches up when you reopen a chat in the same window."
+        }
+    }
+    private var replyPicker: some View {
+        VStack(alignment:.leading,spacing:7) {
+            heading("Agent replies")
+            Picker("Agent replies",selection:$r.policy.replyScope) {
+                ForEach(r.policy.replyScopes,id:\.self) { scope in
+                    Text(replyLabel(scope)).tag(scope)
+                }
+            }.pickerStyle(.segmented).labelsHidden()
+            Text(replyDetail).fixedSize(horizontal:false,vertical:true)
+            if r.policy.readChatGPT {
+                Toggle("Collect earlier messages in recorded ChatGPT chats",isOn:Binding(
+                    get:{ r.policy.readEarlierChatGPT },set:{ r.policy.earlierChatGPT = $0 ? true : nil }))
+                    .toggleStyle(CheckStyle()).foregroundStyle(ink).padding(.top,3)
+                Text("When you open a chat, Write checks for a recorded exchange and reads the available conversation. Messages from before recording and during pauses may be included. History starts excluded from export.")
+                    .padding(.leading,21).fixedSize(horizontal:false,vertical:true)
+            }
+            if r.policy.collectReplies {
+                Text("Replies can contain private code or data. Review them before export.")
+                    .fixedSize(horizontal:false,vertical:true)
+            } else if r.activeProject && r.entries.contains(where:{ $0.method.isReply }) {
+                Text("Previously saved replies stay in this project. Use Review writing to exclude them from export.")
+                    .fixedSize(horizontal:false,vertical:true)
+            }
+        }.font(.system(size:12)).foregroundStyle(quiet)
+    }
     var setup: some View {
         VStack(alignment: .leading, spacing: 0) {
             if r.refreshingAccess {
@@ -386,6 +481,10 @@ struct Dashboard: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    if r.policy.hasAgents {
+                        replyPicker
+                        Divider().padding(.vertical,12)
+                    }
                     HStack {
                         heading("Sources")
                         Spacer()
@@ -429,16 +528,21 @@ struct Dashboard: View {
                             sourceToggle(host, .site(host), Binding(get: { r.policy.domains.contains(host) }, set: { if !$0 { r.policy.domains.remove(host) } })).lineLimit(1).help(host)
                         }
                     }.toggleStyle(CheckStyle())
-                    if r.policy.chats {
+                    if r.policy.chats && !r.policy.collectReplies {
                         Text(r.policy.tools.contains(.codex) ? "Capture desktop drafts and new user prompts from local Codex sessions." : "Capture drafts in the Codex desktop app.")
                             .font(.system(size:12)).foregroundStyle(quiet).padding(.top,9)
-                    } else if r.policy.tools.contains(.codex) {
+                    } else if !r.policy.chats && r.policy.tools.contains(.codex) {
                         Text("Select Codex chats to capture desktop chat messages.").font(.system(size:12)).foregroundStyle(quiet).padding(.top,9)
                     }
                     if r.policy.docs {
                         Toggle("Read the Google Docs canvas with on-device OCR",isOn:$r.policy.vision)
                             .toggleStyle(CheckStyle()).padding(.top,11)
                     }
+                    Toggle("Safari and voice transcripts",isOn:Binding(
+                        get:{ r.policy.manualAudio == true },set:{ r.policy.manualAudio = $0 ? true : nil }))
+                        .toggleStyle(CheckStyle()).padding(.top,11)
+                    Text("Start each session manually. Audio stays off until you confirm.")
+                        .foregroundStyle(quiet).font(.system(size:12)).padding(.leading,21).padding(.top,3)
                     permissions
                     Divider().padding(.vertical, 13)
                     VStack(alignment: .leading, spacing: 9) {
@@ -456,7 +560,7 @@ struct Dashboard: View {
         }
     }
     private var anyMissing: Bool {
-        !r.policy.docs || !r.policy.slackWeb || !r.policy.tools.isSuperset(of: Tool.allCases) ||
+        !r.policy.docs || !r.policy.slackWeb || r.policy.manualAudio != true || !r.policy.tools.isSuperset(of: Tool.allCases) ||
             !Set(r.policy.apps.keys).isSuperset(of: Policy.defaults.keys)
     }
     private func setAll(_ on: Bool) {
@@ -464,11 +568,15 @@ struct Dashboard: View {
             r.policy.apps.merge(Policy.defaults) { current,_ in current }
             r.policy.tools = Set(Tool.allCases)
         } else {
+            r.policy.agentReplies = nil
+            r.policy.visibleChatGPT = nil
+            r.policy.earlierChatGPT = nil
             r.policy.apps.removeAll()
             r.policy.domains.removeAll()
             r.policy.tools.removeAll()
         }
         r.policy.docs = on; r.policy.slackWeb = on
+        r.policy.manualAudio = on ? true : nil
         r.refreshPermissions()
     }
     func sourceToggle(_ label: String, _ key: SourceKey, _ selected: Binding<Bool>) -> some View {
@@ -510,6 +618,12 @@ struct Dashboard: View {
                 if !r.entries.isEmpty {
                     Text(r.savedSummary).font(.system(size:12)).foregroundStyle(quiet).lineLimit(3).padding(.top,6)
                 }
+                if let hook = r.codexHookNote, r.policy.readChatGPT {
+                    Text(hook).font(.system(size:12)).foregroundStyle(quiet).padding(.top,6)
+                }
+                if let note = r.lastDesktopNote, r.policy.collectReplies {
+                    Text(note).font(.system(size:12)).foregroundStyle(quiet).padding(.top,6)
+                }
                 if r.live && !r.connected.isSuperset(of:r.policy.tools) {
                     let missing = Tool.allCases.filter { r.policy.tools.contains($0) && !r.connected.contains($0) }.map(\.rawValue).joined(separator: ", ")
                     Text("Waiting for local history from \(missing).").foregroundStyle(quiet).font(.system(size: 12)).padding(.top, 6)
@@ -522,15 +636,33 @@ struct Dashboard: View {
                         .font(.system(size: 12)).foregroundStyle(.orange).padding(.top, 6)
                 }
                 Divider().padding(.vertical, 15)
-                Text(r.live ? "You can close this window. Use the menu bar to pause or export." : "No new writing will be saved until you resume.")
-                    .font(.system(size: 12)).foregroundStyle(quiet)
+                if r.policy.manualAudio == true && r.audio == nil {
+                    HStack(spacing:12) {
+                        Button { r.showingAudioSetup = true } label: {
+                            Label("Transcribe audio…",systemImage:"waveform")
+                        }.disabled(!r.canTranscribe)
+                        Text(r.audioStatus ?? (r.live ? "Safari, Google Meet or a voice note" : "Resume the project to transcribe."))
+                            .font(.system(size:12)).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                    }
+                } else {
+                    Text(r.audio != nil ? "Finish transcription to keep the last words. Pause discards pending audio." :
+                         r.live ? "Use the menu bar to pause or export. Enable transcripts in Configure." : "No new records will be saved until you resume.")
+                        .font(.system(size: 12)).foregroundStyle(quiet)
+                }
             }
             HStack {
-                Button("Review writing") { r.reviewing = true }.disabled(r.entries.isEmpty)
-                if r.mode != .finished {
-                    Button("Configure…") { r.configure() }.help("Pause and edit project settings")
+                Button("Review records") { r.reviewingTranscripts = false; r.reviewing = true }.disabled(r.entries.isEmpty)
+                if r.policy.readEarlierChatGPT || r.entries.contains(where:{ $0.method.isReply }) {
+                    Button("Agent transcripts") { r.reviewingTranscripts = true; r.reviewing = true }
                 }
                 Spacer()
+                if r.mode != .finished {
+                    if r.policy.chats && !r.policy.readEarlierChatGPT && !r.entries.contains(where:{ $0.method.isReply }) {
+                        Text(r.policy.readChatGPT ? "ChatGPT desktop replies · On" : "ChatGPT desktop replies · Off")
+                            .font(.system(size:12,weight:.medium)).foregroundStyle(ink)
+                    }
+                    Button("Configure…") { r.configure() }.help("Pause and edit project settings")
+                }
             }.padding(.vertical, 15)
         }
     }
@@ -549,7 +681,7 @@ struct Dashboard: View {
                 Spacer()
                 Button(startLabel) {
                     r.confirmSetup()
-                    if r.live && r.loginWarning == nil { dismissWindow(id: "writing") }
+                    if r.live && r.loginWarning == nil && r.policy.manualAudio != true { dismissWindow(id: "writing") }
                 }.buttonStyle(MainButtonStyle()).disabled(!r.mayStart).opacity(r.mayStart ? 1 : 0.48)
             } else if r.mode == .finished {
                 Button("Export again…") { r.export() }.disabled(!r.canExport)
@@ -598,25 +730,68 @@ struct Dashboard: View {
     }
     private func recordRow(_ record: WritingRecord) -> some View {
         let total = record.observations.count
-        let selected = record.observations.filter { !r.excluded.contains($0.id) }.count
-        let uncertain = record.kind == .estimate || record.kind == .fragments
+        let selected = record.observations.filter(r.isIncluded).count
+        let anchorExcluded = record.first.history.map { r.excluded.contains($0.before) } ?? false
+        let parentExcluded = anchorExcluded || (record.first.replyTo.map(r.excluded.contains) ?? false)
+        let uncertain = record.kind == .estimate || record.kind == .speech || record.kind == .fragments || record.first.method == .visibleResponse
         return HStack(alignment:.top,spacing:11) {
             Button {
                 r.setIncluded(record,selected != total)
             } label: {
                 Image(systemName:selected == 0 ? "square" : selected == total ? "checkmark.square.fill" : "minus.square.fill")
                     .font(.system(size:14,weight:.medium)).foregroundStyle(selected == 0 ? quiet : ink)
-            }.buttonStyle(.plain).accessibilityLabel("Include record").accessibilityValue("\(selected) of \(total)")
+            }.buttonStyle(.plain).disabled(parentExcluded)
+                .help(parentExcluded ? "Include the prompt first" : "Include in export")
+                .accessibilityLabel("Include record").accessibilityValue("\(selected) of \(total)")
             VStack(alignment:.leading,spacing:7) {
                 HStack(spacing:9) {
                     Text(record.source).fontWeight(.semibold)
-                    Text(record.label).foregroundStyle(uncertain ? Color.orange : quiet)
+                    Text(record.first.history != nil ? record.label : record.turnId == record.id ? "Prompt" :
+                         record.first.method == .visibleResponse && record.source == Policy.chatName ? "ChatGPT reply" : record.label)
+                        .foregroundStyle(uncertain ? Color.orange : quiet)
                     Spacer()
-                    Text(record.updatedAt.formatted(date:.abbreviated,time:.shortened)).foregroundStyle(quiet)
+                    if let history = record.first.history {
+                        Text(history.sentAt?.formatted(date:.abbreviated,time:.shortened) ?? "Earlier context").foregroundStyle(quiet)
+                    } else {
+                        Text(record.updatedAt.formatted(date:.abbreviated,time:record.kind == .speech ? .standard : .shortened)).foregroundStyle(quiet)
+                    }
                 }.font(.system(size:12))
+                if record.first.userAttached == true {
+                    Text("Added in review").font(.caption).foregroundStyle(.secondary)
+                } else if record.observations.count == 1 && r.allowsReviewReply(record.first) {
+                    HStack(spacing:10) {
+                        if let status = r.pendingChatStatus(record.id) {
+                            Text("ChatGPT · " + status).font(.caption).foregroundStyle(.secondary)
+                        }
+                        DDAddReply(recorder:r,prompt:record.first)
+                    }
+                }
+                if parentExcluded {
+                    Text(anchorExcluded ? "Excluded with the recorded exchange" : "Excluded with its prompt")
+                        .font(.system(size:11)).foregroundStyle(quiet).lineLimit(1)
+                }
+                if let recovered = record.first.recoveredUpdates {
+                    Toggle("Include updates recovered from chat history",isOn:Binding(
+                        get:{ !r.excluded.contains(recovered.id) },set:{ r.setIncluded(recovered.id,$0) }))
+                        .toggleStyle(CheckStyle()).font(.caption).disabled(selected == 0)
+                }
+                if let updates = record.first.allUpdates {
+                    ForEach(updates.indices,id:\.self) { index in
+                        let recovered = record.first.recoveredUpdates != nil && record.first.progressMessages?.contains(updates[index]) != true
+                        Text("Update \(index+1)" + (recovered ? " · From chat history" : "")).font(.caption).foregroundStyle(quiet)
+                        Text(verbatim:updates[index]).textSelection(.enabled)
+                            .fixedSize(horizontal:false,vertical:true).foregroundStyle(selected > 0 ? ink : quiet)
+                    }
+                    Text("Final answer").font(.caption).foregroundStyle(quiet)
+                }
                 Text(verbatim:record.preview).textSelection(.enabled)
                     .fixedSize(horizontal:false,vertical:true)
                     .foregroundStyle(selected > 0 ? ink : quiet)
+                if let preview = r.pendingChatPreview(record.id) {
+                    Text("ChatGPT reply · Live preview").font(.caption).foregroundStyle(quiet)
+                    Text(verbatim:preview).textSelection(.enabled).foregroundStyle(ink)
+                        .fixedSize(horizontal:false,vertical:true)
+                }
                 if total > 1 {
                     DisclosureGroup {
                         VStack(alignment:.leading,spacing:0) {
@@ -635,6 +810,96 @@ struct Dashboard: View {
             if total == 1 { removeButton(record.id) }
         }.padding(.vertical,13).padding(.trailing,6)
     }
+    @ViewBuilder private func earlierMessages(_ chat: WritingRecord.Transcript? = nil) -> some View {
+        let rows = chat?.turns.flatMap { $0.records.map(\.first) } ?? r.entries
+        let prior = rows.filter { $0.history != nil }
+        let recovered = rows.filter { $0.recoveredUpdates != nil }
+        if !prior.isEmpty || !recovered.isEmpty || r.policy.readEarlierChatGPT {
+            VStack(alignment:.leading,spacing:7) {
+                HStack {
+                    Text(chat != nil && chat?.id != .unlinked ? "Earlier messages in this chat" : "Earlier ChatGPT messages").fontWeight(.medium)
+                    Spacer()
+                    if r.policy.readEarlierChatGPT && r.live {
+                        if r.importingHistory { ProgressView().controlSize(.small) }
+                        Button("Read ChatGPT export…") { r.chooseChatExport() }.disabled(r.importingHistory || r.pagingChat != nil)
+                    }
+                }
+                if !prior.isEmpty || !recovered.isEmpty {
+                    let ids = Set(prior.map(\.id) + recovered.compactMap { $0.recoveredUpdates?.id })
+                    let active = recovered.filter(r.isIncluded).compactMap { $0.recoveredUpdates?.id }.filter { !r.excluded.contains($0) }.count
+                    HStack {
+                        Text("\(prior.filter(r.isIncluded).count + active) of \(ids.count) selected").foregroundStyle(quiet)
+                        Spacer()
+                        Button("Include earlier messages") { r.select(r.excluded.subtracting(ids)) }
+                        Button("Exclude") { r.select(r.excluded.union(ids)) }
+                    }
+                }
+                if let note = r.historyNote { Text(note).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true) }
+                if r.policy.readEarlierChatGPT && r.live {
+                    Text("For longer chats, scroll up in ChatGPT a few turns at a time. A local export can fill gaps.")
+                        .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+                }
+            }.font(.system(size:12)).controlSize(.small).padding(.vertical,10)
+            Divider()
+        }
+    }
+    private func turnRow(_ group: WritingRecord.ReviewGroup) -> some View {
+        VStack(alignment:.leading,spacing:0) {
+            ForEach(group.records) { record in
+                if record.first.replyTo != nil { Divider().padding(.leading,28) }
+                recordRow(record)
+            }
+        }
+        .padding(.leading,group.records.count > 1 ? 10 : 0)
+        .overlay(alignment:.leading) {
+            if group.records.count > 1 {
+                Capsule().fill(Color.accentColor.opacity(0.6)).frame(width:3).padding(.vertical,12)
+            }
+        }
+    }
+    @ViewBuilder private var transcriptReview: some View {
+        let transcripts = r.transcripts
+        let selected = transcripts.first(where:{ $0.id == chosenTranscript }) ?? transcripts.first
+        if let chat = selected {
+            HStack {
+                Picker("Conversation",selection:Binding(get:{ chat.id },set:{ chosenTranscript = $0 })) {
+                    ForEach(transcripts) { item in
+                        Text(verbatim:item.label).lineLimit(1).tag(item.id)
+                    }
+                }.labelsHidden().lineLimit(1).frame(maxWidth:.infinity,alignment:.leading).disabled(r.pagingChat != nil)
+                Text("\(chat.turns.count) prompts · \(chat.replyCount) replies").font(.callout).foregroundStyle(quiet)
+            }.padding(.vertical,7)
+            if case let .chat(id) = chat.id, r.live, r.policy.readEarlierChatGPT {
+                HStack {
+                    if r.pagingChat != nil {
+                        Button("Cancel scan") { r.cancelOlderPages() }
+                    } else {
+                        Button("Load older pages") { r.requestOlderPages(id) }.disabled(r.importingHistory)
+                    }
+                    Text("Scrolls this chat upward when you switch back to ChatGPT.")
+                        .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+                }.font(.callout).controlSize(.small).padding(.bottom,6)
+            }
+        }
+        ScrollView {
+            LazyVStack(alignment:.leading,spacing:0) {
+                earlierMessages(selected)
+                if let chat = selected {
+                    if chat.id == .unlinked {
+                        Text("These pairs haven't been linked to a conversation. They may be from different chats.")
+                            .font(.callout).foregroundStyle(quiet).padding(.vertical,8)
+                    }
+                    ForEach(chat.turns) { group in
+                        turnRow(group)
+                        Divider()
+                    }
+                } else {
+                    Text("No matched replies yet. Open a recorded chat in ChatGPT or read its local export.")
+                        .foregroundStyle(quiet).padding(.vertical,14)
+                }
+            }
+        }.id(selected?.id)
+    }
     @ViewBuilder var review: some View {
         if r.entries.isEmpty {
             VStack(spacing:9) {
@@ -645,18 +910,112 @@ struct Dashboard: View {
         } else {
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:0) {
+                    earlierMessages()
+                    if r.entries.contains(where:{ $0.method == .speech }) {
+                        let ids = Set(r.entries.filter { $0.method == .speech }.map(\.id))
+                        HStack {
+                            Text("\(ids.subtracting(r.excluded).count) of \(ids.count) transcript segments selected")
+                                .foregroundStyle(quiet)
+                            Spacer()
+                            Button("Include transcripts") { r.select(r.excluded.subtracting(ids)) }
+                            Button("Exclude") { r.select(r.excluded.union(ids)) }
+                        }.controlSize(.small).font(.system(size:12)).padding(.top,10)
+                    }
                     HStack {
-                        Text("Check for private details before sharing.").foregroundStyle(quiet)
+                        Text("Check for private details.").foregroundStyle(quiet)
                         Spacer()
                         Button("Select all") { r.select([]) }
-                        Button("Exclude estimates") { r.select(r.excluded.union(r.entries.filter { $0.method == .docs }.map(\.id))) }
+                        if r.entries.contains(where:{ $0.method.isReply }) {
+                            Button("Exclude replies") { r.select(r.excluded.union(r.entries.filter { $0.method.isReply }.map(\.id))) }
+                        }
+                        if r.entries.contains(where:{ $0.method == .docs }) {
+                            Button("Exclude estimates") { r.select(r.excluded.union(r.entries.filter { $0.method == .docs }.map(\.id))) }
+                        }
                     }.controlSize(.small).font(.system(size:12)).padding(.vertical,12)
-                    ForEach(r.reviewRecords) { record in
+                    ForEach(r.reviewGroups) { group in
                         Divider()
-                        recordRow(record)
+                        turnRow(group)
                     }
                 }
             }
         }
+    }
+}
+
+@MainActor private struct DDAddReply: View {
+    @ObservedObject var recorder: Recorder
+    let prompt: Entry
+    @State private var open = false
+    @State private var value = ""
+    @State private var failure: String?
+
+    var body: some View {
+        Button("Add reply…") { open = true }
+            .font(.system(size:12))
+            .buttonStyle(.link)
+            .sheet(isPresented:$open,onDismiss:{ value = ""; failure = nil }) {
+                VStack(alignment:.leading,spacing:12) {
+                    Text("Add ChatGPT reply").font(.title2.weight(.medium))
+                    Text(verbatim:String(prompt.text.prefix(240))).lineLimit(4).foregroundStyle(.secondary)
+                    Text("Paste the answer for this prompt. Write will mark it as added in review.")
+                    TextEditor(text:$value).font(.body).frame(minHeight:170)
+                        .accessibilityLabel("Reply text")
+                        .overlay(RoundedRectangle(cornerRadius:6).stroke(.secondary.opacity(0.4)))
+                    if let failure { Text(failure).foregroundStyle(.orange).font(.callout) }
+                    HStack {
+                        Button("Cancel") { open = false }.keyboardShortcut(.cancelAction)
+                        Spacer()
+                        Button("Save reply") {
+                            failure = recorder.attachReviewReply(value,to:prompt)
+                            if failure == nil { open = false }
+                        }.keyboardShortcut(.defaultAction)
+                            .disabled(value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                    }
+                }.frame(width:470).padding(22)
+            }
+    }
+}
+
+struct AudioSetup: View {
+    @ObservedObject var r: Recorder
+    @State private var mode = AudioMode.safari
+    @State private var consent = false
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(alignment:.leading,spacing:16) {
+            Label("Transcribe audio",systemImage:"waveform").font(.title2.weight(.semibold))
+            Picker("Source",selection:$mode) {
+                ForEach(AudioMode.allCases,id:\.self) { source in Text(source.rawValue).tag(source) }
+            }.labelsHidden().pickerStyle(.segmented).onChange(of:mode) { _,_ in consent = false }
+            VStack(alignment:.leading,spacing:9) {
+                if mode.usesSafari {
+                    Label("All audible Safari tabs and windows",systemImage:"safari").fontWeight(.medium)
+                    Text("Mute every other tab first. macOS may ask for Screen & System Audio Recording. This session takes audio only.")
+                }
+                switch mode {
+                case .safari:
+                    Text("The microphone stays off. Finish manually when playback ends.")
+                case .meet:
+                    Label("Default microphone and Safari on separate tracks",systemImage:"mic").fontWeight(.medium)
+                    Text("Join the call first and keep Meet selected in Safari. DiffData checks English mute and leave controls via Accessibility. Mute detection can lag. Use headphones and finish before a private conversation.")
+                case .voice:
+                    Label("Default microphone only",systemImage:"mic").fontWeight(.medium)
+                    Text("For personal dictation. This records nearby voices independently of any call’s mute button. Use Google Meet mode for calls.")
+                }
+            }.fixedSize(horizontal:false,vertical:true)
+            Divider()
+            Text(LocalSpeech.whisper == nil ? "English · Apple Speech on this Mac" : "English · Whisper on this Mac")
+                .fontWeight(.medium)
+            Text("Only text and timing are kept. Transcripts start excluded from export. Include them in Review records after checking for mistakes and private details.")
+                .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+            Toggle("I have permission to transcribe this audio and everyone on the call agrees.",
+                   isOn:$consent).fixedSize(horizontal:false,vertical:true)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Start transcription") { r.startAudio(mode,consent:consent) }
+                    .keyboardShortcut(.defaultAction).disabled(!consent || !r.canTranscribe)
+            }
+        }.padding(24).frame(width:500)
     }
 }

@@ -6,6 +6,7 @@ struct Line: Equatable {
     let text: String
     let x: CGFloat
     let y: CGFloat
+    var height: CGFloat = 0
     // A short OCR reading can end in a misread caret. Accept the longer
     // reading only at the same position, with a stable leading word fragment.
     func grows(from prior: Line) -> Bool {
@@ -23,6 +24,49 @@ struct Line: Equatable {
 }
 struct Page: Equatable {
     let lines: [Line]
+    // In-memory scanline comparisons from the same verified document crop.
+    // OCR may change a heading or disappear for a frame even though every
+    // pixel in that line is unchanged. Do not count that as an edit.
+    struct Scanlines: Equatable {
+        let width: Int
+        let rows: [Int]
+
+        init(pixels: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int) {
+            self.width = width
+            rows = (0..<height).map { y in
+                var row = Hasher()
+                row.combine(bytes:UnsafeRawBufferPointer(start:pixels + y*stride,count:width*4))
+                return row.finalize()
+            }
+        }
+    }
+    var scanlines: Scanlines? = nil
+
+    func stabilizing(against previous: Page?) -> Page {
+        guard let previous, let old = previous.scanlines, let scanlines,
+              old.width == scanlines.width, old.rows.count == scanlines.rows.count else { return self }
+        if old.rows == scanlines.rows { return previous }
+        let height = CGFloat(scanlines.rows.count)
+        func changed(_ line: Line) -> Bool {
+            let radius = max(6,line.height * height / 2) + 2
+            let lower = max(0,Int(line.y * height - radius))
+            let upper = min(Int(height),Int(ceil(line.y * height + radius)))
+            return lower >= upper || !old.rows[lower..<upper].elementsEqual(scanlines.rows[lower..<upper])
+        }
+        let current = lines.filter(changed)
+        let stable = previous.lines.filter { prior in
+            !changed(prior) && !current.contains(where:{ $0.aligned(with:prior) })
+        }
+        guard !stable.isEmpty else { return self }
+        let combined = (stable + current).sorted(by:Self.readingOrder)
+        guard combined.count <= 200, combined.reduce(0,{ $0 + $1.text.utf8.count }) <= 16000 else { return self }
+        return Page(lines:combined,scanlines:scanlines)
+    }
+
+    static func readingOrder(_ a: Line, _ b: Line) -> Bool {
+        let p = Int(a.y * 180), q = Int(b.y * 180)
+        return p == q ? a.x < b.x : p < q
+    }
     var string: String { lines.map(\.text).joined(separator: "\n") }
 
     // A single, localized insertion between stable neighbors. This is evidence of a
@@ -120,35 +164,105 @@ struct Page: Equatable {
         text.lowercased().replacingOccurrences(of:"\n",with:" ").replacingOccurrences(of:"’",with:"'")
     }
 
-    // Follow a known draft through a visual wrap. The first box must
-    // stay put, and the unchanged text before the insertion is excluded.
-    // Never search the page for a similar paragraph or splice two frames.
+    // A change in one OCR glyph need not end a much longer draft.
+    // Require the rest of the old prefix, including several characters
+    // after the discrepancy, to be present in the same current reading.
+    private static func oneGlyphChanged(_ old: String, _ new: String) -> Bool {
+        guard old.count >= 8, new.count > old.count else { return false }
+        let prefix = old.commonPrefix(with:new).count
+        guard prefix >= 3, prefix <= old.count - 4 else { return false }
+        return new.dropFirst(prefix+1).starts(with:old.dropFirst(prefix+1))
+    }
+
+    // Only consider one literal append at a fixed position, with an
+    // unchanged neighbor. The other rows may have minor recognition
+    // differences, but none may move or grow. A second, growing observation
+    // and independent activity are required before this can be saved.
+    func localAppend(in new: Page) -> (line: Line, head: String)? {
+        guard lines.count == new.lines.count, lines.count >= 2 else { return nil }
+        var candidate: Int?
+        for i in lines.indices {
+            let old = lines[i], next = new.lines[i]
+            guard old.aligned(with:next) else { return nil }
+            if old.text == next.text { continue }
+            if next.text.count > old.text.count {
+                guard candidate == nil, old.text.count >= 4, next.text.count <= old.text.count + 48,
+                      next.text.hasPrefix(old.text) else { return nil }
+                candidate = i
+            } else {
+                guard old.text.count == next.text.count, old.text.count >= 6,
+                      zip(old.text,next.text).filter({ $0 != $1 }).count == 1 else { return nil }
+            }
+        }
+        guard let i = candidate,
+              [i-1,i+1].contains(where:{ lines.indices.contains($0) &&
+                  lines[$0].text == new.lines[$0].text && abs(lines[$0].y-lines[i].y) > 0.012 }) else { return nil }
+        return (new.lines[i],lines[i].text)
+    }
+
+    // Follow a known draft through a visual wrap. Match its exact prior
+    // rows uniquely, then follow their positions rather than assuming
+    // that the writer is on the last line of the viewport.
+
     func followingParagraph(_ draft: String, to new: Page) -> String? {
+        guard let match = paragraphReading(draft,to:new), !match.needsGrowth else { return nil }
+        return match.text
+    }
+
+    fileprivate func paragraphReading(_ draft: String, to new: Page) -> (text: String, needsGrowth: Bool)? {
         let parts = draft.components(separatedBy:"\n")
         guard let first = parts.first, !first.isEmpty, parts.count <= 12,
               parts.count <= lines.count, draft.count <= 1536 else { return nil }
-        let prior = Array(lines.suffix(parts.count))
-        guard prior[0].text.hasSuffix(first),
-              zip(prior.dropFirst(),parts.dropFirst()).allSatisfy({ $0.text == $1 }) else { return nil }
-        if parts.count == 1 && lines.dropLast().contains(where:{ $0.text.hasSuffix(first) }) { return nil }
+        let matches = (0...(lines.count-parts.count)).filter { index in
+            lines[index].text.hasSuffix(first) &&
+                zip(lines.dropFirst(index+1),parts.dropFirst()).allSatisfy({ $0.text == $1 })
+        }
+        guard matches.count == 1, let start = matches.first else { return nil }
+        let end = start + parts.count
+        let prior = Array(lines[start..<end])
         let head = String(prior[0].text.dropLast(first.count))
         let anchors = new.lines.indices.filter { prior[0].aligned(with:new.lines[$0]) }
         guard anchors.count == 1, let index = anchors.first,
               new.lines[index].text.hasPrefix(head) else { return nil }
-        let current = Array(new.lines[index...])
-        guard (prior.count...min(12,prior.count + 1)).contains(current.count),
-              zip(prior,current).allSatisfy({ $0.aligned(with:$1) }) else { return nil }
+        let limit: Int
+        if end < lines.count {
+            // Text below the draft must still bound the edit, in place or
+            // pushed down by one verified wrap. Never include the neighbor.
+            let below = lines[end], after = index + prior.count
+            guard below.y > prior[prior.count-1].y + 0.012, after < new.lines.count else { return nil }
+            if below.text == new.lines[after].text, below.aligned(with:new.lines[after]) {
+                limit = after
+            } else {
+                guard after+1 < new.lines.count else { return nil }
+                let shifted = new.lines[after+1]
+                let dy = new.lines[after].y - new.lines[after-1].y
+                guard below.text == shifted.text, abs(below.x-shifted.x) < 0.035,
+                      below.aligned(with:shifted) || abs(shifted.y-below.y-dy) < 0.010 else { return nil }
+                limit = after+1
+            }
+        } else { limit = new.lines.count }
+        guard (prior.count...min(12,prior.count + 1)).contains(limit-index) else { return nil }
+        let current = Array(new.lines[index..<limit])
+        guard zip(prior,current).allSatisfy({ $0.aligned(with:$1) }) else { return nil }
+        var needsGrowth = false
         if current.count > prior.count {
             let last = current[prior.count], above = current[prior.count-1]
-            // A new row alone is not evidence of a wrap. Require a word
-            // to move down, keeping its prefix. A clean whole-page diff
-            // can still establish a new line with fresh activity.
             let priorEnd = prior[prior.count-1].text
             guard last.y - above.y > 0.012, last.y - above.y <= 0.085,
-                  abs(last.x - above.x) < 0.035, (1...32).contains(last.text.count),
-                  priorEnd.hasPrefix(above.text + " ") else { return nil }
-            let moved = String(priorEnd.dropFirst(above.text.count + 1))
-            guard !moved.isEmpty, last.text.commonPrefix(with:moved).count >= max(1,moved.count - 1) else { return nil }
+                  abs(last.x - above.x) < 0.035, (1...32).contains(last.text.count) else { return nil }
+            if priorEnd == above.text {
+                // The first word can land entirely between OCR frames.
+                // An adjacent row alone is ambiguous. Keep it provisional
+                // until it grows, with the same prior draft and new input.
+                guard draft.count >= 4, lines.count + 1 == new.lines.count,
+                      zip(prior,current).allSatisfy({ $0.text == $1.text }),
+                      !lines.contains(where:{ $0.aligned(with:last) && $0.text == last.text }) else { return nil }
+                needsGrowth = true
+            } else {
+                guard priorEnd.hasPrefix(above.text + " ") else { return nil }
+                let moved = String(priorEnd.dropFirst(above.text.count + 1))
+                guard !moved.isEmpty, last.text.commonPrefix(with:moved).count >= max(1,moved.count - 1) else { return nil }
+            }
         }
         var words = current.map(\.text)
         words[0] = String(words[0].dropFirst(head.count))
@@ -163,8 +277,9 @@ struct Page: Equatable {
         // Keep both anchors intact and use only the new visible text.
         let backspace = next.count >= 4 && old.hasPrefix(next) && old.count - next.count <= 32
         let corrected = old.count >= 4 && shared >= max(3,old.count - 3)
-        guard backspace || corrected || (shared == old.count && shared + head.count >= 4) else { return nil }
-        return observed
+        guard backspace || corrected || Page.oneGlyphChanged(old,next) ||
+                (shared == old.count && shared + head.count >= 4) else { return nil }
+        return (observed,needsGrowth)
     }
 
     // A blinking cursor can toggle a final glyph during a pause. Keep the
@@ -213,14 +328,17 @@ struct DocumentDraft {
     // A new row can appear one or two frames before its activity signal.
     // It is ineligible for output until a distinct event and further visible
     // growth confirm the row. A static paste, timeout or move cannot confirm it.
-    private var tentative: (line: Line, at: Date, event: Date)?
+    private var tentative: (line: Line, head: String, at: Date, event: Date)?
     // A moved word can precede the next activity sample. Keep this first
     // reading out of the preview until a new event and more text agree.
-    private var waitingWrap: (text: String, at: Date)?
+    private var waitingWrap: (text: String, at: Date, event: Date)?
     private var waitingBlock: (text: String, at: Date, fresh: Bool)?
     private var missingSince: Date?
+    private var unstableSince: Date?
     enum LineEvidence: String, Codable {
         case waiting, confirmed, tracked, discarded, paragraph, flicker, blockWaiting, blockConfirmed, missingRow
+        case localWaiting, localConfirmed, wholePage, continuedLine, noMatch, differentDraft, awaitingActivity
+        case wrapWaiting, wrapConfirmed
     }
     private(set) var lineEvidence: LineEvidence?
     private(set) var lastActivity = Date.distantPast
@@ -255,12 +373,13 @@ struct DocumentDraft {
         return .idle
     }
 
-    mutating func accept(page: Page, at now: Date, activity: TimeInterval, scroll: TimeInterval) -> Entry? {
+    mutating func accept(page observed: Page, at now: Date, activity: TimeInterval, scroll: TimeInterval) -> Entry? {
         decision = .baseline
         lineEvidence = nil
         guard now > sampledAt else { signal = .outOfOrder; decision = .skipped; return nil }
         signal = activitySignal(at:now,age:activity,scroll:scroll)
         sampledAt = now
+        let page = signal == .scroll ? observed : observed.stabilizing(against:latest)
         if signal == .scroll {
             let e = finish()
             base = page; latest = page
@@ -278,10 +397,17 @@ struct DocumentDraft {
         let changed = latest?.string != page.string
         let newLine = changed ? startPage.appendedLine(in:page) : nil
         let direct = recent && changed ? startPage.insertion(to:page) : nil
+        // An otherwise stable viewport can contain a changing OCR glyph
+        // outside the editor. Keep the same two-read rule as a new line.
+        let local = changed && pending == nil && !blocked && (direct == nil || tentative != nil) &&
+            newLine == nil ? startPage.localAppend(in:page) : nil
+        let possibleRow = newLine ?? local?.line
+        let head = local?.head ?? ""
         var confirmed: String?
         if let first = tentative {
             tentative = nil
-            guard let row = newLine, now.timeIntervalSince(first.at) <= 1.1,
+            guard let row = possibleRow, first.head == head, now.timeIntervalSince(first.at) <= 1.1,
+                  head.isEmpty || row.text.hasPrefix(first.line.text),
                   row.text.count <= first.line.text.count + 32, row.aligned(with:first.line),
                   !Guard.suspect(page.string), !Guard.suspect(row.text),
                   row.text == first.line.text || row.grows(from:first.line) else {
@@ -292,19 +418,20 @@ struct DocumentDraft {
                 return nil
             }
             if fresh && lastActivity.timeIntervalSince(first.event) > 0.05 && row.grows(from:first.line) {
-                confirmed = row.text
-                lineEvidence = .confirmed
+                confirmed = String(row.text.dropFirst(head.count))
+                lineEvidence = head.isEmpty ? .confirmed : .localConfirmed
             } else {
                 tentative = first
-                lineEvidence = .waiting
+                lineEvidence = head.isEmpty ? .waiting : .localWaiting
                 decision = .held
                 return nil
             }
-        } else if pending == nil, !blocked, direct == nil, let row = newLine,
-                  row.text.count <= 12, now.timeIntervalSince(lastActivity) <= 1.1,
-                  latest?.appendedLine(in:page) != nil, !Guard.suspect(page.string), !Guard.suspect(row.text) {
-            tentative = (row,now,lastActivity)
-            lineEvidence = .waiting
+        } else if pending == nil, !blocked, direct == nil, let row = possibleRow,
+                  row.text.count - head.count <= 12, now.timeIntervalSince(lastActivity) <= 1.1,
+                  (local == nil ? latest?.appendedLine(in:page) != nil : fresh && latest?.localAppend(in:page) != nil),
+                  !Guard.suspect(page.string), !Guard.suspect(row.text) {
+            tentative = (row,head,now,lastActivity)
+            lineEvidence = head.isEmpty ? .waiting : .localWaiting
             decision = .held
             return nil
         }
@@ -314,6 +441,19 @@ struct DocumentDraft {
             if let seen = waitingBlock {
                 let same = text == seen.text
                 let growing = text.hasPrefix(seen.text) && text.count <= seen.text.count + 32
+                // A trailing glyph may change while a new line is appearing.
+                // Recheck this reading on the next frame, keeping the original
+                // deadline and requiring the older rows to remain identical.
+                if !growing, fresh, now.timeIntervalSince(seen.at) <= 0.65,
+                   text.count >= seen.text.count, text.count <= seen.text.count + 12,
+                   let tail = seen.text.split(separator:"\n").last, tail.count >= 4,
+                   text.hasPrefix(seen.text.dropLast()),
+                   text.filter({ $0 == "\n" }).count == seen.text.filter({ $0 == "\n" }).count {
+                    waitingBlock = (text,seen.at,true)
+                    lineEvidence = .blockWaiting
+                    decision = .held
+                    return nil
+                }
                 guard now.timeIntervalSince(seen.at) <= 1.1, growing else {
                     decision = .ended
                     lineEvidence = .discarded
@@ -362,7 +502,21 @@ struct DocumentDraft {
            row.text == prior.text || row.grows(from:prior) || (fresh && row.correctsEnd(of:prior)) {
             tracked = row.text
         }
-        let paragraph = changed && tracked == nil ? pending.flatMap { latest?.followingParagraph($0.text,to:page) } : nil
+        let reading = changed && tracked == nil ? pending.flatMap { latest?.paragraphReading($0.text,to:page) } : nil
+        var paragraph = reading?.text
+        if let reading, reading.needsGrowth, waitingWrap == nil {
+            paragraph = nil
+            // Leave a clean, direct page diff and confirmed blocks alone.
+            // Do not advance the baseline on a speculative line.
+            if block == nil, direct == nil, !blocked, !Guard.suspect(page.string),
+               now.timeIntervalSince(lastActivity) <= 1.1, now.timeIntervalSince(firstEdit ?? now) <= 45,
+               activity <= 1.5, let last = reading.text.split(separator:"\n").last, last.count <= 12 {
+                waitingWrap = (reading.text,now,lastActivity)
+                decision = .held
+                lineEvidence = .wrapWaiting
+                return nil
+            }
+        }
         let anchored = block ?? tracked ?? paragraph ?? (changed ? pending.flatMap { latest?.continuing($0.text,to:page) } : nil)
         if paragraph != nil { lineEvidence = .paragraph }
         if let held = waitingWrap {
@@ -376,14 +530,17 @@ struct DocumentDraft {
                     base = page; latest = page
                     return e
                 }
-                if !fresh || !growing {
+                if !fresh || !growing || lastActivity.timeIntervalSince(held.event) <= 0.05 {
                     waitingWrap = held
                     decision = .held
+                    lineEvidence = .wrapWaiting
                     return nil
                 }
+                lineEvidence = .wrapConfirmed
             }
         }
         if !recent && changed && (anchored == nil || anchored != pending?.text) {
+            if lineEvidence == nil { lineEvidence = .awaitingActivity }
             if let old = pending?.text, let anchored, !Guard.suspect(page.string),
                Page.terminalNoise(old,anchored), now.timeIntervalSince(lastActivity) <= 8,
                now.timeIntervalSince(firstEdit ?? now) <= 45 {
@@ -395,7 +552,7 @@ struct DocumentDraft {
                now.timeIntervalSince(lastActivity) <= 1.1, now.timeIntervalSince(firstEdit ?? now) <= 45,
                activity <= 1.5, paragraph.components(separatedBy:"\n").count > old.components(separatedBy:"\n").count,
                paragraph.replacingOccurrences(of:"\n",with:" ").hasPrefix(old.replacingOccurrences(of:"\n",with:" ")) {
-                waitingWrap = (paragraph,now)
+                waitingWrap = (paragraph,now,lastActivity)
                 decision = .held
                 return nil
             }
@@ -408,6 +565,10 @@ struct DocumentDraft {
                 decision = .held
                 return nil
             }
+            // Native activity can arrive every other image. Keep comparing
+            // to the last confirmed text while the current reading settles.
+            // An idle frame cannot commit or extend this deadline.
+            if canHoldFrame(page,at:now,age:activity) { return nil }
             // Do not fold in a collaborator's change after the user stops.
             decision = .ended
             let e = finish()
@@ -429,19 +590,24 @@ struct DocumentDraft {
                       signal != .continuing || anchored == insertion ||
                         (pending.map { insertion.hasPrefix($0.text) && !insertion.contains("\n") } ?? false) {
                 if tracked == insertion { lineEvidence = .tracked }
+                if lineEvidence == nil { lineEvidence = direct == insertion ? .wholePage : .continuedLine }
                 if insertion != pending?.text {
                     let e = Entry(id: pending?.id ?? UUID(), source: "Google Docs", method: .docs,
                                   startedAt: firstEdit ?? now, updatedAt: now, fragments: [insertion])
                     pending = e.valid ? e : nil
                     decision = pending == nil ? .skipped : .updated
                 }
-            } else if !uncertain && !blocked {
-                // A single failed comparison must not erase the last good
-                // observation. Retry against the same baseline, never this frame.
-                decision = .held
-                uncertain = true
-                return nil
             } else {
+                // Distinguish missing anchors from conflicting edits in test
+                // reports. Do not persist document text or coordinates.
+                if lineEvidence == nil { lineEvidence = candidate == nil ? .noMatch : .differentDraft }
+                if canHoldFrame(page,at:now,age:activity) { return nil }
+                if !uncertain && !blocked {
+                    // Retry against the last confirmed frame.
+                    decision = .held
+                    uncertain = true
+                    return nil
+                }
                 // The view changed persistently. End this edit and rebaseline.
                 decision = .ended
                 if page.lines.isEmpty { pending = nil }
@@ -451,6 +617,7 @@ struct DocumentDraft {
             }
         }
         latest = page
+        unstableSince = nil
         uncertain = false
         // Give a writer time to pause mid-sentence. Focus changes, scrolling,
         // export and explicit stop still finish immediately.
@@ -460,7 +627,21 @@ struct DocumentDraft {
         }
         return nil
     }
+    // Bridge one slow recognition cycle during active editing, but never
+    // authorize text by waiting, or carry it across scroll or focus changes.
+    private mutating func canHoldFrame(_ page: Page, at now: Date, age: TimeInterval) -> Bool {
+        guard !blocked, !page.lines.isEmpty, !Guard.suspect(page.string),
+              age <= 1.5, now.timeIntervalSince(lastActivity) <= 1.55,
+              now.timeIntervalSince(firstEdit ?? now) <= 45 else { return false }
+        let since = unstableSince ?? now
+        guard now.timeIntervalSince(since) < 0.8 else { return false }
+        unstableSince = since
+        uncertain = true
+        decision = .held
+        return true
+    }
     mutating func finish() -> Entry? {
+        unstableSince = nil
         let e = blocked ? nil : pending
         pending = nil; blocked = false; uncertain = false; firstEdit = nil; base = latest
         lastAdvance = nil; tentative = nil; waitingWrap = nil; waitingBlock = nil; missingSince = nil
@@ -523,7 +704,7 @@ struct OCRResult {
 // sometimes recognized as I, l, 1, or part of the preceding glyph. Check
 // its shape before OCR instead of guessing from the last letter of a word.
 enum DocumentImage {
-    static func prepare(_ source: CGImage) -> (image: CGImage, filtered: Bool) {
+    static func prepare(_ source: CGImage, onRows: ((Page.Scanlines) -> Void)? = nil) -> (image: CGImage, filtered: Bool) {
         let w = source.width, h = source.height
         guard (1...3600).contains(w), (1...3600).contains(h),
               let space = CGColorSpace(name:CGColorSpace.sRGB),
@@ -547,6 +728,7 @@ enum DocumentImage {
             }
         }
         guard let image = bitmap.makeImage() else { return (source,false) }
+        onRows?(Page.Scanlines(pixels:UnsafePointer(pixels),width:w,height:h,stride:stride))
         return (image,box != nil)
     }
 
@@ -623,9 +805,11 @@ enum LocalVision {
     // errors can cause a second pass. No additional image is acquired.
     static func read(_ source: CGImage,
                      using run: (CGImage,VNRequestTextRecognitionLevel) throws -> Page = recognize) -> OCRResult {
-        let (image,filtered) = DocumentImage.prepare(source)
+        var rows: Page.Scanlines?
+        let (image,filtered) = DocumentImage.prepare(source) { rows = $0 }
         do {
-            let page = try autoreleasepool { try run(image,.accurate) }
+            var page = try autoreleasepool { try run(image,.accurate) }
+            page.scanlines = rows
             return OCRResult(page:page,filteredCaret:filtered)
         } catch {
             let first = OCRIssue(error:error)
@@ -637,7 +821,8 @@ enum LocalVision {
                 return OCRResult(page:nil,retriedAfter:first,failure:OCRIssue(.bitmap))
             }
             do {
-                let page = try autoreleasepool { try run(image,.fast) }
+                var page = try autoreleasepool { try run(image,.fast) }
+                page.scanlines = rows
                 guard !page.lines.isEmpty else {
                     return OCRResult(page:nil,retriedAfter:first,failure:OCRIssue(.emptyRetry))
                 }
@@ -657,11 +842,8 @@ enum LocalVision {
             guard let c = obs.topCandidates(1).first, c.confidence >= 0.45 else { return nil }
             let text = c.string.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty, text != "|", text != "¦" else { return nil }
-            return Line(text: text, x: obs.boundingBox.minX, y: 1 - obs.boundingBox.midY)
-        }.sorted { a,b in
-            let p = Int(a.y * 180), q = Int(b.y * 180)
-            return p == q ? a.x < b.x : p < q
-        }
+            return Line(text:text,x:obs.boundingBox.minX,y:1 - obs.boundingBox.midY,height:obs.boundingBox.height)
+        }.sorted(by:Page.readingOrder)
         guard lines.count <= 200, lines.reduce(0, { $0 + $1.text.utf8.count }) <= 16000 else { throw CocoaError(.fileReadTooLarge) }
         return Page(lines: lines)
     }

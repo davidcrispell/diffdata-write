@@ -1,5 +1,16 @@
 import Foundation
 
+// One random ID per explicit session. A track identifies an audio source,
+// never the speaker or the person responsible for the words.
+struct AudioOrigin: Codable, Equatable {
+    enum Track: String, Codable { case safari, microphone }
+    enum Engine: String, Codable { case apple = "apple_on_device", whisper = "whisper_base_en" }
+    let session: UUID
+    let track: Track
+    let engine: Engine
+    var label: String { track == .safari ? "Safari audio" : "Microphone" }
+}
+
 // Facts about a draft, never old field values, raw keystrokes, or deleted text.
 struct EditSummary: Codable, Equatable {
     enum Basis: String, Codable {
@@ -35,6 +46,14 @@ struct EditSummary: Codable, Equatable {
     var end: End
     var interruption: Interruption? = nil
     var lastEditAtClear: Bool? = nil
+    // The observed insertion omitted one leading character. Both the
+    // composer and a new, independently identified user bubble agreed.
+    var visibleInitial: Bool? = nil
+    // Every recorded character already belonged to the insertion. The
+    // transcript confirmed that the insertion was also the entire message.
+    var visibleWhole: Bool? = nil
+    var verifiedInsertion: Bool { basis == .insertion && (visibleInitial == true || visibleWhole == true) }
+    var fullPrompt: Bool { basis.wholeComposer || verifiedInsertion }
 }
 
 // Old versions have individual changes, no boundary information and second-
@@ -43,12 +62,17 @@ struct EditSummary: Codable, Equatable {
 struct WritingRecord: Identifiable {
     enum Kind: String, Codable {
         case prompt = "submitted_prompt"
+        case response = "agent_response"
         case draft = "chat_draft"
         case insertion = "field_insertion"
         case estimate = "document_change"
         case fragments = "partial_text"
+        case speech = "speech_transcript"
     }
     let observations: [Entry] // chronological
+    // The prompt's vault ID is also the exchange ID. Never export an app's
+    // conversation ID or mark an unpaired draft as a submitted request.
+    private(set) var turnId: UUID? = nil
     var first: Entry { observations[0] }
     var id: UUID { first.id }
     var source: String { first.source }
@@ -57,12 +81,14 @@ struct WritingRecord: Identifiable {
     var fragments: [String] { observations.flatMap(\.fragments) }
     var kind: Kind {
         switch first.method {
-        case .prompt, .codex: return .prompt
+        case .prompt, .codex, .claude, .earlierPrompt: return .prompt
+        case .response, .visibleResponse, .earlierReply: return .response
         case .docs: return .estimate
+        case .speech: return .speech
         case .field:
             switch first.edit?.basis {
             case .draft, .replacement: return .draft
-            case .insertion: return .insertion
+            case .insertion: return first.edit?.verifiedInsertion == true ? .draft : .insertion
             case nil: return .fragments
             }
         }
@@ -73,11 +99,17 @@ struct WritingRecord: Identifiable {
     struct Quality: Codable, Equatable {
         enum Tier: String, Codable {
             case submitted
+            case agent = "agent_response"
             case draftCandidate = "draft_candidate"
             case review
         }
         enum Flag: String, Codable {
             case visualEstimate = "visual_estimate"
+            case speechEstimate = "speech_estimate"
+            case visibleReply = "visible_reply"
+            case earlierChat = "earlier_chat_context"
+            case visibleInitial = "initial_matched_on_screen"
+            case visibleWhole = "whole_prompt_matched_on_screen"
             case uncertainAuthor = "authorship_uncertain"
             case missingContext = "partial_field"
             case replaced = "replaced_baseline"
@@ -91,6 +123,7 @@ struct WritingRecord: Identifiable {
         let flags: [Flag]
     }
     var quality: Quality {
+        if first.history != nil { return Quality(tier:.review, flags:[.earlierChat]) }
         var flags = [Quality.Flag]()
         if observations.count != 1 || first.fragments.count != 1 { flags.append(.fragments) }
         switch kind {
@@ -99,14 +132,21 @@ struct WritingRecord: Identifiable {
                 flags.append(.placeholder)
             }
             if flags.isEmpty { return Quality(tier:.submitted,flags:[]) }
+        case .response:
+            if first.method == .visibleResponse { flags.append(.visibleReply) }
+            if flags.isEmpty { return Quality(tier:.agent,flags:[]) }
         case .estimate:
             flags += [.visualEstimate,.uncertainAuthor]
+        case .speech:
+            flags += [.speechEstimate,.uncertainAuthor]
         case .fragments:
             if flags.isEmpty { flags.append(.fragments) }
         case .insertion, .draft:
             let edit = first.edit
             if kind == .insertion { flags.append(.missingContext) }
             if edit?.basis == .replacement { flags.append(.replaced) }
+            if edit?.visibleInitial == true { flags.append(.visibleInitial) }
+            if edit?.visibleWhole == true { flags.append(.visibleWhole) }
             if edit?.interruption != nil || edit?.end == .change || edit?.end == .gap {
                 flags.append(.interrupted)
             } else if edit?.end != .cleared { flags.append(.noClear) }
@@ -117,25 +157,37 @@ struct WritingRecord: Identifiable {
     }
 
     var label: String {
+        if first.history != nil { return first.method.label }
         switch kind {
         case .prompt: return "Submitted prompt"
+        case .response: return "Agent reply"
         case .draft: return "Observed draft"
         case .insertion: return "Inserted text"
         case .estimate: return "OCR estimate"
+        case .speech: return "Transcript"
         case .fragments: return observations.count == 1 ? "Partial text" : "Grouped by time"
         }
     }
     var detail: String {
+        if let history = first.history {
+            return history.via == .desktop ? "Earlier chat · desktop text · time unknown" : "Earlier chat · local ChatGPT export"
+        }
         switch kind {
-        case .prompt: return first.method == .codex ? "Local session" : "Prompt history"
+        case .prompt: return first.method == .prompt ? "Prompt history" : "Local session"
+        case .response: return first.method == .visibleResponse ? "Visible reply · check for truncation" : "Final reply · local session"
         case .estimate: return "Visible addition · authorship uncertain"
+        case .speech:
+            let duration = max(1, Int(updatedAt.timeIntervalSince(startedAt).rounded()))
+            return "\(duration)s · \(first.audio?.engine == .whisper ? "Whisper" : "Apple Speech") · speaker unverified"
         case .fragments:
             return fragments.count > 1 ? "\(fragments.count) fragments · gaps unknown" : "Start and end unknown"
         case .draft, .insertion:
             guard let edit = first.edit else { return "" }
             let count = "\(edit.revisions) observed " + (edit.revisions == 1 ? "change" : "changes")
             switch edit.end {
-            case .cleared: return count + " · field cleared"
+            case .cleared:
+                if edit.visibleWhole == true { return count + " · full prompt verified in chat" }
+                return count + (edit.visibleInitial == true ? " · first character verified in chat" : " · field cleared")
             case .gap, .change: return count + " · " + (edit.interruption?.label ?? "interrupted")
             case .editing: return count + " · last snapshot"
             case .focus: return count + " · focus moved"
@@ -152,6 +204,18 @@ struct WritingRecord: Identifiable {
     }
     // The vault and recorder both keep newest first. Preserve ordering on ties.
     static func group(_ newestFirst: [Entry], excluding: Set<UUID> = []) -> [Self] {
+        // A reply cannot leave the project without its matching prompt.
+        let referenced = Set(newestFirst.compactMap(\.replyTo))
+        var parents = [UUID:String]()
+        if !referenced.isEmpty {
+            for e in newestFirst where referenced.contains(e.id) && !excluding.contains(e.id) && e.canHaveReply && e.valid {
+                parents[e.id] = e.source
+            }
+        }
+        // Place older messages before their recorded prompt without inventing
+        // send times for text exposed by Accessibility. Live rows keep their order.
+        let earlier = Dictionary(grouping:newestFirst.filter { $0.history != nil },by:{ $0.history!.before })
+        var following = [UUID:[Self]]()
         var records = [Self]()
         var batch = [Entry]()
         func emit() {
@@ -159,8 +223,30 @@ struct WritingRecord: Identifiable {
             records.append(Self(observations:batch))
             batch = []
         }
-        for entry in newestFirst.reversed() {
+        for var entry in newestFirst.reversed() {
+            if entry.history != nil { continue }
             guard !excluding.contains(entry.id), entry.valid else { emit(); continue }
+            if let recovered = entry.recoveredUpdates, excluding.contains(recovered.id) {
+                entry.recoveredUpdates = nil
+            }
+            if let parent = entry.replyTo, parents[parent] != entry.source { emit(); continue }
+            if let history = earlier[entry.id], entry.canHaveReply, entry.source == Policy.chatName {
+                emit()
+                var recovered: Entry?
+                for item in history.sorted(by:{ $0.history!.offset < $1.history!.offset }) {
+                    guard item.valid, !excluding.contains(item.id), item.conversationId == entry.conversationId else { continue }
+                    if let parent = item.replyTo, parents[parent] != item.source { continue }
+                    if item.history?.offset == 1 { recovered = item; continue }
+                    if item.history!.offset > 1 {
+                        following[entry.id,default:[]].append(Self(observations:[item]))
+                        continue
+                    }
+                    records.append(Self(observations:[item]))
+                }
+                records.append(Self(observations:[entry]))
+                if let recovered { records.append(Self(observations:[recovered])) }
+                continue
+            }
             guard eligible(entry) else {
                 emit()
                 records.append(Self(observations:[entry]))
@@ -176,7 +262,82 @@ struct WritingRecord: Identifiable {
             batch.append(entry)
         }
         emit()
+        if !following.isEmpty {
+            // Insert context from after a known exchange after its reply,
+            // keeping the order of unrelated live observations unchanged.
+            let answered = Set(records.compactMap { $0.first.replyTo })
+            records = records.flatMap { item -> [Self] in
+                let id = item.first.replyTo ?? item.id
+                guard item.first.replyTo != nil || !answered.contains(id),
+                      let rest = following[id] else { return [item] }
+                return [item] + rest
+            }
+        }
+        let paired = Set(records.compactMap { $0.first.replyTo })
+        for i in records.indices {
+            if let parent = records[i].first.replyTo { records[i].turnId = parent }
+            else if paired.contains(records[i].id) { records[i].turnId = records[i].id }
+        }
         return records.reversed()
+    }
+
+    // Sort by the most recent member in Review. Keep prompt and reply as
+    // independent records for inclusion, deletion, and chronological export.
+    struct ReviewGroup: Identifiable {
+        let id: UUID
+        var records: [WritingRecord]
+    }
+    static func reviewGroups(_ newestFirst: [WritingRecord]) -> [ReviewGroup] {
+        var index = [UUID:Int]()
+        var result = [ReviewGroup]()
+        for record in newestFirst {
+            let id = record.turnId ?? record.id
+            if let i = index[id] {
+                if record.id == id { result[i].records.insert(record,at:0) }
+                else { result[i].records.append(record) }
+            } else {
+                index[id] = result.count
+                result.append(ReviewGroup(id:id,records:[record]))
+            }
+        }
+        return result
+    }
+
+    // Project transcripts are a view of existing records, including
+    // exchanges captured before history collection was enabled. Never
+    // infer that two prompts belong together just because of their times.
+    struct Transcript: Identifiable {
+        enum Key: Hashable { case chat(UUID), unlinked }
+        let id: Key
+        var turns: [ReviewGroup]
+        var replyCount: Int { turns.filter{ $0.records.count > 1 }.count }
+        var label: String {
+            guard case .chat = id, let first = turns.first?.records.first else { return "Other recorded exchanges" }
+            let text = first.preview.split(whereSeparator:\.isWhitespace).joined(separator:" ")
+            return String(text.prefix(52)) + (text.count > 52 ? "…" : "")
+        }
+    }
+    static func transcripts(_ newestFirst: [WritingRecord]) -> [Transcript] {
+        var answers = [UUID:WritingRecord]()
+        for row in newestFirst {
+            if let parent = row.first.replyTo { answers[parent] = row }
+        }
+        var index = [Transcript.Key:Int]()
+        var chats = [Transcript]()
+        for prompt in newestFirst where prompt.first.canHaveReply {
+            let reply = answers[prompt.id]
+            let chat = prompt.first.conversationId ?? reply?.first.conversationId
+            guard chat != nil || reply != nil else { continue }
+            let key = chat.map(Transcript.Key.chat) ?? .unlinked
+            if index[key] == nil {
+                index[key] = chats.count
+                chats.append(Transcript(id:key,turns:[]))
+            }
+            guard let i = index[key] else { continue }
+            chats[i].turns.append(ReviewGroup(id:prompt.id,records:[prompt]+[reply].compactMap{$0}))
+        }
+        for i in chats.indices { chats[i].turns.reverse() }
+        return chats.filter{$0.id != .unlinked} + chats.filter{$0.id == .unlinked}
     }
 }
 
@@ -191,14 +352,28 @@ extension WritingRecord: Encodable {
     }
     private enum Key: CodingKey {
         case id, source, method, kind, startedAt, updatedAt, fragments, text, edit
-        case grouping, observations, hasGaps, submissionConfirmed, quality
+        case grouping, observations, hasGaps, submissionConfirmed, quality, role, turnId, replyTo, audio, history, conversationId, assistantMessages
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy:Key.self)
         try c.encode(id,forKey:.id)
         try c.encode(source,forKey:.source)
-        try c.encode(first.method,forKey:.method)
+        try c.encode(first.userAttached == true ? "user_attached_reply" : first.method.rawValue,forKey:.method)
         try c.encode(kind,forKey:.kind)
+        try c.encodeIfPresent(turnId,forKey:.turnId)
+        try c.encodeIfPresent(first.conversationId,forKey:.conversationId)
+        try c.encodeIfPresent(first.history,forKey:.history)
+        try c.encodeIfPresent(first.audio,forKey:.audio)
+        if kind == .response {
+            try c.encode("assistant",forKey:.role)
+            try c.encodeIfPresent(first.replyTo,forKey:.replyTo)
+            if let updates = first.allUpdates {
+                let messages = updates.map { ["phase":"progress","text":$0] } + [["phase":"final","text":first.text]]
+                try c.encode(messages,forKey:.assistantMessages)
+            }
+        } else if kind == .prompt || (kind == .draft && Policy.isChat(first.source) && first.source != "Slack") {
+            try c.encode("user",forKey:.role)
+        }
         try c.encode(startedAt,forKey:.startedAt)
         try c.encode(updatedAt,forKey:.updatedAt)
         let pieces = fragments

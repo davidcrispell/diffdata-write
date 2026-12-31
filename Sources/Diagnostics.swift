@@ -6,18 +6,30 @@ import Darwin
 enum TestSource: String, Codable, CaseIterable {
     case codex = "Codex chats", slack = "Slack", docs = "Google Docs"
 
+    case claude = "Claude", notes = "Notes", pages = "Pages", textEdit = "TextEdit"
+
+    var isDocument: Bool { Policy.isDocumentEditor(rawValue) }
+    var title: String {
+        switch self {
+        case .codex: return "Codex chats"
+        case .claude: return "Claude Desktop"
+        default: return rawValue
+        }
+    }
     var logName: String {
         switch self {
         case .codex: return "Codex.jsonl"
         case .slack: return "Slack.jsonl"
         case .docs: return "GoogleDocs.jsonl"
+        case .claude: return "Claude.jsonl"
+        case .notes: return "Notes.jsonl"
+        case .pages: return "Pages.jsonl"
+        case .textEdit: return "TextEdit.jsonl"
         }
     }
     var policy: Policy {
         var p = Policy()
-        p.apps = [:]
-        if self == .codex { p.apps[Policy.codexID] = rawValue }
-        if self == .slack { p.apps[Policy.slackID] = rawValue }
+        p.apps = Policy.defaults.filter { $0.value == rawValue }
         p.docs = self == .docs
         p.vision = p.docs
         p.slackWeb = false
@@ -98,6 +110,8 @@ struct ProbeRow: Codable {
     var interruption: EditSummary.Interruption?
     var retryResumed: Bool?
     var retryChange: ComposerRetry.Change?
+    enum EditorPosition: String, Codable { case atEnd, inside, selected }
+    var editorPosition: EditorPosition?
     var largeEdit: Int?
     var docActivity: DocumentDraft.Activity?
     var docDecision: DocumentDraft.Decision?
@@ -177,7 +191,7 @@ final class ProbeRead {
         let fd = open(temporary.path,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
         stream = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
-        let build = Int(Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "23")
+        let build = Int(Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "46")
         add(ProbeRow(event:.start,source:source,build:build,testKind:kind),at:start)
         // Replacing a test never follows a link at the destination.
         guard !failed, rename(temporary.path,file.path) == 0 else {
@@ -242,6 +256,11 @@ final class ProbeRead {
         r.recent = recent
         r.retryResumed = resumed
         r.retryChange = retryChange
+        if source.isDocument, !snap.inferredCaret,
+           resumed || [.retry, .waiting, .rejected, .provisional].contains(outcome) {
+            r.editorPosition = snap.selection.length > 0 ? .selected :
+                snap.selection.location == snap.value.utf16.count ? .atEnd : .inside
+        }
         r.largeEdit = kind == .free && outcome == .accepted ? largeEdit : nil
         r.length = snap.value.utf16.count
         if kind == .free, source != .docs, initialCharacters == nil, changed, outcome == .baseline {
@@ -472,9 +491,9 @@ struct DiagnosticReport {
             lines += docsMetrics
         } else {
             if kind == .free, let initial = fields.first?.initialCharacters {
-                lines.append(Self.baselineNote(initial))
+                lines.append(source?.isDocument == true ? "Document opened with \(initial) characters." : Self.baselineNote(initial))
             }
-            if kind == .free, !records.isEmpty, records.allSatisfy({ $0.tier != nil }) {
+            if kind == .free, source?.isDocument != true, !records.isEmpty, records.allSatisfy({ $0.tier != nil }) {
                 let candidates = records.filter { $0.tier == .draftCandidate }.count
                 lines.append("Draft candidates \(candidates)  ·  Review \(records.count - candidates)")
             }
@@ -525,6 +544,7 @@ struct DiagnosticReport {
             ("Unavailable",rows.compactMap { $0.failure?.rawValue }),
             ("Decisions",reads.compactMap { $0.outcome?.rawValue }),
             ("Retry types",reads.compactMap { $0.retryChange?.rawValue }),
+            ("Editor position during retries",reads.compactMap { $0.editorPosition?.rawValue }),
             ("Draft returns",reads.compactMap { $0.draftReturn?.rawValue }),
             ("Docs activity",rows.compactMap { $0.docActivity?.rawValue }),
             ("Docs decisions",rows.compactMap { $0.docDecision?.rawValue }),
@@ -546,6 +566,7 @@ struct DiagnosticReport {
         for row in timeline.suffix(40) {
             var parts = [String(row.us/1000),row.outcome?.rawValue ?? row.event.rawValue]
             if let change = row.retryChange { parts.append(change.rawValue) }
+            if let position = row.editorPosition { parts.append(position.rawValue) }
             if let delta = row.largeEdit { parts.append("large edit " + String(delta)) }
             if let first = row.retriedAfter {
                 parts.append("retry after " + first.label)

@@ -1,0 +1,26 @@
+#!/bin/bash
+# Standalone macOS check for generated images. No installation or launch.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p build/cache
+export SWIFT_MODULECACHE_PATH="$PWD/build/cache" CLANG_MODULE_CACHE_PATH="$PWD/build/cache"
+export MACOSX_DEPLOYMENT_TARGET=14.0 TMPDIR="$PWD/build/"
+out="$PWD/build/DiffData OCR Check.app"
+mkdir -p "$out/Contents/MacOS"
+cat >"$out/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>CanvasCheck</string>
+<key>CFBundleIdentifier</key><string>org.diffdata.canvascheck</string>
+<key>CFBundleName</key><string>DiffData OCR Check</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+</dict></plist>
+PLIST
+swiftc -D TESTING -swift-version 5 -module-cache-path "$SWIFT_MODULECACHE_PATH" -parse-as-library \
+    Sources/{Writing,Records,ChatHistory,Histories,Codex,CodexHooks,Replies,DesktopReplies,ClaudeReplies,Fields,Documents,Health,Project,Diagnostics,SpeechAudio,SafariAudio,Recorder,Window}.swift \
+    Tests/CanvasCheck.swift -o "$out/Contents/MacOS/CanvasCheck"
+/usr/bin/codesign --force --sign - --timestamp=none "$out"
+/usr/bin/codesign --verify --strict "$out"
+echo "$out"

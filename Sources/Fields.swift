@@ -10,10 +10,20 @@ struct Policy: Codable, Equatable {
     static let codexID = "com.openai.codex"
     static let slackID = "com.tinyspeck.slackmacgap"
     static let chatName = "Codex chats"
+    static let claudeID = "com.anthropic.claudefordesktop"
+    static let pagesID = "com.apple.iWork.Pages"
+    static let notesID = "com.apple.Notes"
+    static let textEditID = "com.apple.TextEdit"
+    static func isChat(_ source: String) -> Bool {
+        source == chatName || source == "Slack" || source == "Claude"
+    }
+    static func isDocumentEditor(_ source: String) -> Bool {
+        source == "Pages" || source == "Notes" || source == "TextEdit"
+    }
+    static func tracksEdits(_ source: String) -> Bool { isChat(source) || isDocumentEditor(source) }
     static let defaults = [
-        "com.tinyspeck.slackmacgap": "Slack", "com.openai.codex": "Codex chats",
-        "com.anthropic.claudefordesktop": "Claude", "com.apple.TextEdit": "TextEdit",
-        "com.apple.Notes": "Notes", "com.apple.iWork.Pages": "Pages"
+        slackID: "Slack", codexID: chatName, claudeID: "Claude",
+        textEditID: "TextEdit", notesID: "Notes", pagesID: "Pages"
     ]
     var apps = defaults
     var domains = Set<String>()
@@ -21,8 +31,28 @@ struct Policy: Codable, Equatable {
     var slackWeb = true
     var vision = true
     var tools = Set(Tool.allCases)
+    // This only allows a project with no writing sources. No audio source,
+    // grant or recording intent is restored from project settings.
+    var manualAudio: Bool?
     // Older projects did not authorize local session event files.
     var sessionEvents: Bool?
+    // An absent choice in an existing project never opts it in.
+    var agentReplies: Bool?
+    // Desktop Work and ordinary chats share an app. A prior local-session
+    // opt-in alone never enables reading the visible ChatGPT transcript.
+    var visibleChatGPT: Bool?
+    // Earlier messages have separate consent, including on upgraded projects.
+    var earlierChatGPT: Bool?
+    var readChatGPT: Bool { collectReplies && chats && visibleChatGPT == true }
+    var readEarlierChatGPT: Bool { readChatGPT && earlierChatGPT == true }
+    mutating func normalizeReplies() {
+        if !hasAgents { agentReplies = nil }
+        if !chats || !collectReplies { visibleChatGPT = nil }
+        if !readChatGPT { earlierChatGPT = nil }
+    }
+    var claudeDesktop: Bool { apps[Self.claudeID] != nil }
+    var hasAgents: Bool { chats || claudeDesktop || !tools.isEmpty }
+    var collectReplies: Bool { agentReplies == true && hasAgents }
     var chats: Bool { apps[Self.codexID] != nil }
     var useEvents: Bool { sessionEvents == true && chats }
     var needsScreen: Bool { docs && vision }
@@ -48,6 +78,29 @@ struct Policy: Codable, Equatable {
         if host == "app.slack.com" { return slackWeb && url.path.hasPrefix("/client/") ? "Slack" : nil }
         if Guard.sensitive(url.path) || url.path.range(of: #"(?i)/(auth|account|checkout|profile|payment|billing|security|signin|signup|settings)\b"#, options: .regularExpression) != nil { return nil }
         return domains.contains(host) ? host : nil
+    }
+}
+
+// The picker projects the existing two permissions. Opening setup or upgrading
+// a project with only agentReplies never grants visible ChatGPT access.
+extension Policy {
+    enum ReplyScope: Hashable { case off, agents, withChatGPT }
+
+    var replyScopes: [ReplyScope] {
+        guard hasAgents else { return [.off] }
+        return chats ? [.off, .agents, .withChatGPT] : [.off, .agents]
+    }
+    var replyScope: ReplyScope {
+        get {
+            guard collectReplies else { return .off }
+            return readChatGPT ? .withChatGPT : .agents
+        }
+        set {
+            guard replyScopes.contains(newValue) else { return }
+            agentReplies = newValue == .off ? nil : true
+            visibleChatGPT = newValue == .withChatGPT ? true : nil
+            if newValue != .withChatGPT { earlierChatGPT = nil }
+        }
     }
 }
 
@@ -109,7 +162,7 @@ enum Reading {
     var documentTarget: DocumentTarget? { if case let .document(t) = self { return t }; return nil }
 }
 
-private extension AXUIElement {
+extension AXUIElement {
     func attr(_ name: String) -> CFTypeRef? {
         var result: CFTypeRef?
         guard AXUIElementCopyAttributeValue(self, name as CFString, &result) == .success else { return nil }
@@ -149,14 +202,16 @@ private extension AXUIElement {
     }
     // Some native and Electron rich-text editors expose text through stringForRange
     // even when the simple value is absent or stale.
-    func textValue(count: Int?, composer: Bool, probe: ProbeRead? = nil) -> String? {
-        var direct = string("AXValue")
+    func textValue(count: Int?, composer: Bool, native: Bool, probe: ProbeRead? = nil) -> String? {
+        let raw = attr("AXValue")
+        let direct = (raw as? String) ?? (raw as? NSAttributedString)?.string
+        let tracked = composer || native
         if let probe, let direct, !Guard.suspect(direct) {
             probe.row.path = .direct
             probe.row.directCount = direct.utf16.count
             probe.row.directPrefix = FixtureValue(direct)?.prefix
         }
-        if composer, let count, let text = direct, text.utf16.count != count,
+        if tracked, let count, let text = direct, text.utf16.count != count,
            let currentCount = attr("AXNumberOfCharacters") as? Int {
             // The editor can grow between the first count and AXValue.
             // Asking for the earlier range would clip the end of a fast edit.
@@ -164,27 +219,50 @@ private extension AXUIElement {
             if currentCount != count { probe?.row.failure = .inconsistentCount; return nil }
             if currentCount == 0, text == string("AXPlaceholderValue") { probe?.row.path = .empty; return "" }
         }
-        // Restrict this fallback to the verified, focused editable host. Never
-        // traverse the surrounding chat, message list, or browser document.
+        if let direct, !(composer && count == nil && direct.isEmpty),
+           count == nil || direct.utf16.count == count || !tracked { return direct }
+        if tracked, count == 0, direct?.isEmpty != false {
+            probe?.row.path = .empty
+            return ""
+        }
+
+        // Ask for the range on the exact editor, including attributed
+        // native text. Never reconstruct a document from its window tree.
+        if let count, (1...250_000).contains(count) {
+            var range = CFRange(location:0,length:count)
+            if let parameter = AXValueCreate(.cfRange,&range) {
+                for key in ["AXStringForRange","AXAttributedStringForRange"] {
+                    var result: CFTypeRef?
+                    guard AXUIElementCopyParameterizedAttributeValue(self,key as CFString,parameter,&result) == .success,
+                          let text = (result as? String) ?? (result as? NSAttributedString)?.string,
+                          text.utf16.count == count else { continue }
+                    if let current = attr("AXNumberOfCharacters") as? Int, current != count {
+                        probe?.row.failure = .inconsistentCount
+                        return nil
+                    }
+                    probe?.row.path = .range
+                    return text
+                }
+            }
+        }
+        // Only a verified, focused chat input may expose its own inline runs.
         if composer && (direct == nil || direct?.isEmpty == true) && count != 0 {
             var budget = 96
             if let text = composerText(depth:0,budget:&budget), !text.isEmpty,
                text != string("AXPlaceholderValue"), count == nil || text.utf16.count == count {
                 probe?.row.path = .children
-                direct = text
+                return text
             }
         }
-        guard let count, count > 0, count <= 250_000,
-              direct == nil || (composer && direct?.utf16.count != count) else {
-            if direct == nil && composer && count == 0 { probe?.row.path = .empty }
-            return direct ?? (composer && count == 0 ? "" : nil)
-        }
-        var range = CFRange(location: 0, length: count)
-        guard let parameter = AXValueCreate(.cfRange, &range) else { return direct }
-        var value: CFTypeRef?
-        if AXUIElementCopyParameterizedAttributeValue(self,"AXStringForRange" as CFString,parameter,&value) == .success,
-           let text = value as? String, text.utf16.count == count { probe?.row.path = .range; return text }
         return direct
+    }
+    func selectionRange() -> CFRange? {
+        var selection = CFRange()
+        if read("AXSelectedTextRange",.cfRange,into:&selection) { return selection }
+        guard let values = attr("AXSelectedTextRanges") as? [AXValue], values.count == 1,
+              let first = values.first, AXValueGetType(first) == .cfRange,
+              AXValueGetValue(first,.cfRange,&selection) else { return nil }
+        return selection
     }
     private func composerText(depth: Int, budget: inout Int) -> String? {
         guard depth < 5, budget > 0 else { return nil }
@@ -206,16 +284,19 @@ private extension AXUIElement {
         let result = pieces.joined(separator:depth == 0 && parts.count > 1 ? "\n" : "")
         return result.utf8.count <= Guard.maxText ? result : nil
     }
-    func editingHost(composer: Bool) -> AXUIElement? {
+    func editingHost(composer: Bool, native: Bool) -> AXUIElement? {
         var element: AXUIElement? = self
-        for _ in 0..<(composer ? 6 : 1) {
+        for _ in 0..<((composer || native) ? 6 : 1) {
             guard let e = element, let role = e.string("AXRole"), !e.protected,
                   e.attr("AXEnabled") as? Bool != false, e.attr("AXReadOnly") as? Bool != true,
                   !["AXWebArea", "AXWindow", "AXApplication", "AXScrollArea", "AXToolbar"].contains(role) else { return nil }
             let ordinary = ["AXTextArea", "AXTextField"].contains(role)
             let editable = e.attr("AXEditable") as? Bool == true || e.writable("AXValue")
             let rich = composer && ["AXGroup","AXText","AXGenericElement"].contains(role) && editable
-            if rich || (ordinary && (editable || e.writable("AXSelectedTextRange") ||
+            let document = native && role == "AXTextArea" &&
+                (e.selectionRange() != nil || e.writable("AXSelectedTextRanges") ||
+                 (e.attr("AXFocused") as? Bool == true && e.attr("AXNumberOfCharacters") != nil))
+            if document || rich || (ordinary && (editable || e.writable("AXSelectedTextRange") ||
                 (composer && (e.attr("AXSelectedTextRange") != nil ||
                     (e.attr("AXFocused") as? Bool == true && e.attr("AXReadOnly") as? Bool == false))))) { return e }
             element = e.child("AXParent")
@@ -315,18 +396,19 @@ struct FieldReader {
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
         func unavailable(_ message: String, _ reason: ProbeRow.Failure) -> Reading {
-            if id == Policy.codexID || id == Policy.slackID {
+            if let source = Policy.defaults[id], Policy.tracksEdits(source) {
                 if probe?.row.failure == nil { probe?.row.failure = reason }
                 return .unavailable(pid,message)
             }
             return .idle(message)
         }
-        guard let focus = app.child("AXFocusedUIElement"), let role = focus.string("AXRole") else { return unavailable("No focused field",.noFocus) }
+        guard let focus = app.child("AXFocusedUIElement") ?? app.child("AXFocusedWindow")?.child("AXFocusedUIElement"),
+              let role = focus.string("AXRole") else { return unavailable("No focused field",.noFocus) }
         var owner: pid_t = 0
         guard AXUIElementGetPid(focus, &owner) == .success, owner == pid || web,
               !focus.protected, focus.attr("AXEnabled") as? Bool != false else { return .idle("Protected field · skipped") }
         var context = id
-        var source = id == Policy.codexID ? Policy.chatName : (policy.apps[id] ?? "")
+        var source = Policy.defaults[id] ?? policy.apps[id] ?? ""
         if web {
             guard let window = app.child("AXFocusedWindow"),
                   let (url, area) = focus.webContext(window:window,policy:policy),
@@ -344,8 +426,10 @@ struct FieldReader {
                 return .document(DocumentTarget(pid:pid,windowID:number,frame:frame,area:body,context:context))
             }
         }
-        let composer = id == Policy.codexID || source == "Slack"
-        guard let editor = focus.editingHost(composer: composer) else {
+        let composer = [Policy.codexID, Policy.slackID, Policy.claudeID].contains(id) || (web && source == "Slack")
+        let native = [Policy.pagesID, Policy.notesID, Policy.textEditID].contains(id)
+        let tracked = composer || native
+        guard let editor = focus.editingHost(composer:composer,native:native) else {
             if source == "Google Docs" { return .idle(!policy.vision ? "Docs image recognition is off" : !canSeeDocs ? "Allow Screen Recording for Google Docs" : "Waiting for the Docs editor") }
             if ["AXTextField","AXTextArea","AXGroup","AXStaticText","AXText"].contains(role) {
                 return unavailable("Waiting for an editable field",.notEditable)
@@ -355,7 +439,7 @@ struct FieldReader {
         let count = editor.attr("AXNumberOfCharacters") as? Int
         if let count, count > 250000 { return .idle("Large field · skipped") }
         probe?.row.reportedCount = count
-        guard let value = editor.textValue(count:count,composer:composer,probe:probe) else {
+        guard let value = editor.textValue(count:count,composer:composer,native:native,probe:probe) else {
             return unavailable("Field does not expose its text",.noValue)
         }
         guard !IsSecureEventInputEnabled() else { return .idle("Secure input · skipped") }
@@ -364,34 +448,35 @@ struct FieldReader {
         }
         // The character count and the returned value can describe two different
         // editor frames. Never treat that transient empty value as a submission.
-        if composer, value.isEmpty, let count, count > 0 { return unavailable("Waiting for the composer",.inconsistentCount) }
-        var sel = CFRange()
-        let hasRange = editor.read("AXSelectedTextRange", .cfRange, into:&sel)
+        if tracked, value.isEmpty, let count, count > 0 { return unavailable("Waiting for the composer",.inconsistentCount) }
         let range: NSRange
-        if hasRange && sel.location >= 0 && sel.location <= value.utf16.count &&
+        let inferred: Bool
+        if let sel = editor.selectionRange(), sel.location >= 0 && sel.location <= value.utf16.count &&
             sel.length >= 0 && sel.length <= value.utf16.count - sel.location {
-            probe?.row.fallbackCaret = false
+            inferred = false
             range = NSRange(location:sel.location,length:sel.length)
-        } else if composer {
-            // Some contenteditable hosts update text and caret in different frames.
-            probe?.row.fallbackCaret = true
+        } else if tracked {
+            // Pages and rich chat editors can expose a full value without
+            // exposing a usable caret. Never treat this as a real selection.
+            inferred = true
             range = NSRange(location:value.utf16.count,length:0)
         } else { return .idle("Field does not expose its caret") }
-        var snap = Snapshot(value:value,selection:range)
+        probe?.row.fallbackCaret = inferred
+        var snap = Snapshot(value:value,selection:range,inferredCaret:inferred)
         guard snap.valid else { return .idle("Waiting for a stable field") }
         var key = FieldID(pid:pid,field:editor,context:context)
-        if composer, let window = editor.child("AXWindow") ?? app.child("AXFocusedWindow") {
+        if tracked, let window = editor.child("AXWindow") ?? app.child("AXFocusedWindow") {
             key.composer = ComposerLocation(window:window,role:editor.string("AXRole") ?? role,
                 identifier:editor.string("AXDOMIdentifier") ?? editor.string("AXIdentifier"),bounds:editor.rect)
         }
         let age = activityAge
-        if composer { snap.activityAge = age }
+        if tracked { snap.activityAge = age }
         probe?.row.ageMS = ProbeRow.milliseconds(age)
         return .field(key,source,snap,age < Snapshot.recentActivityWindow)
     }
 }
 
-// Observe only the currently verified chat input. A notification is a hint to
+// Observe only the currently verified editor. A notification is a hint to
 // sample again. Never read the notification's value, subscribe to keys, or
 // store an event stream. The regular sampler covers editors without AX events.
 final class ComposerObserver {
@@ -400,14 +485,28 @@ final class ComposerObserver {
     private var subscriptions = [String]()
     var subscriptionCount: Int { subscriptions.count }
     private var notify: (() -> Void)?
+    private var valueAt = Date.distantPast
+    private var selectionAt = Date.distantPast
+
+    private func changed(_ name: CFString) {
+        if CFEqual(name,kAXValueChangedNotification as CFString) { valueAt = Date() }
+        if CFEqual(name,kAXSelectedTextChangedNotification as CFString) { selectionAt = Date() }
+        notify?()
+    }
+    func consumePair(for target: FieldID, since previous: Date, at now: Date) -> Bool {
+        guard key == target, valueAt >= previous, selectionAt >= previous,
+              (0...0.22).contains(now.timeIntervalSince(min(valueAt,selectionAt))) else { return false }
+        valueAt = .distantPast; selectionAt = .distantPast
+        return true
+    }
     func watch(_ target: FieldID, onChange: @escaping () -> Void) {
         if key == target { return }
         stop()
         key = target
         var created: AXObserver?
-        guard AXObserverCreate(target.pid, { _,_,_,ptr in
+        guard AXObserverCreate(target.pid, { _,_,name,ptr in
             guard let ptr else { return }
-            Unmanaged<ComposerObserver>.fromOpaque(ptr).takeUnretainedValue().notify?()
+            Unmanaged<ComposerObserver>.fromOpaque(ptr).takeUnretainedValue().changed(name)
         },&created) == .success, let created else { return }
         // Some rich editors move the selection without posting a value event.
         // Neither notification carries text into the recorder.
@@ -422,6 +521,7 @@ final class ComposerObserver {
     }
     func stop() {
         notify = nil
+        valueAt = .distantPast; selectionAt = .distantPast
         if let observer, let key {
             CFRunLoopRemoveSource(CFRunLoopGetMain(),AXObserverGetRunLoopSource(observer),.commonModes)
             for name in subscriptions {
