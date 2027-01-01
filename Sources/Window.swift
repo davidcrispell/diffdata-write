@@ -44,13 +44,15 @@ struct Dashboard: View {
     @State private var site = ""
     @State private var deletion: UUID?
     @State private var chosenTranscript: WritingRecord.Transcript.Key?
+    @State private var accessScroll = 0
+    @State private var hoveringSetup = false
     @State private var resetSelection: [PermissionPlan.Step]?
 
     @Environment(\.dismissWindow) private var dismissWindow
     private var settingUp: Bool { r.configuring }
     private var newProject: Bool { r.project == nil || r.mode == .finished }
     private var startLabel: String {
-        if !r.repairSetup && newProject && r.promptsOnlyNow && r.policy.needsAccess && !r.policy.tools.isEmpty {
+        if r.setupFile == nil && !r.repairSetup && newProject && r.promptsOnlyNow && r.policy.needsAccess && !r.policy.tools.isEmpty {
             if r.policy.manualAudio == true { return "Start without writing apps" }
             return r.policy.collectReplies ? "Start with CLI prompts and replies" : "Start with CLI prompts only"
         }
@@ -104,7 +106,7 @@ struct Dashboard: View {
                     Spacer()
                     Text("\(r.reviewRecords.count) records  ·  \(r.included.count) of \(r.entries.count) observations selected").foregroundStyle(quiet)
                 }.padding(.vertical, 12)
-                if r.policy.readEarlierChatGPT || r.entries.contains(where:{ $0.method.isReply }) {
+                if r.hasAgentReview {
                     Picker("Review",selection:$r.reviewingTranscripts) {
                         Text("All records").tag(false)
                         Text("Agent transcripts").tag(true)
@@ -122,12 +124,9 @@ struct Dashboard: View {
             r.appear()
             if r.consumeQuietLaunch() { DispatchQueue.main.async { dismissWindow(id: "writing") } }
         }
-        .disabled(r.restarting || r.refreshingAccess)
+        .disabled(r.restarting || r.refreshingAccess || r.requesting)
         .sheet(isPresented:$r.showingAudioSetup) { AudioSetup(r:r) }
-        .onChange(of: r.policy) { old,new in
-            if new.docs && !old.docs { r.policy.vision = true }
-            r.sourceSelectionChanged()
-        }
+        .onChange(of:r.policy) { _,_ in r.sourceSelectionChanged() }
         .alert("Remove this entry from this Mac?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } })) {
             Button("Cancel", role: .cancel) { deletion = nil }
             Button("Remove", role: .destructive) { if let id = deletion { r.remove(id) }; deletion = nil }
@@ -155,44 +154,84 @@ struct Dashboard: View {
     func heading(_ text: String) -> some View {
         Text(text.uppercased()).tracking(1.1).font(.system(size: 10, weight: .semibold)).foregroundStyle(quiet)
     }
-    func grant(_ name: String, purpose: String, screen: Bool, allowed: Bool) -> some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
+    private func permissionLabel(_ kind: SetupAccess.Kind) -> (String,String) {
+        let audio = r.policy.manualAudio == true
+        let meet = audio && r.audioPreparation == .meet
+        let safari = audio && r.audioPreparation.usesSafari
+        switch kind {
+        case .accessibility:
+            let fields = r.policy.needsAccess
+            let purpose = fields && meet ? "Read selected writing fields and check Meet’s mute and leave controls." :
+                meet ? "Check Meet’s mute and leave controls." :
+                r.policy.readChatGPT || (r.policy.collectReplies && r.policy.claudeDesktop)
+                    ? "Read selected writing fields and match visible replies." : "Read edits in selected app and web fields."
+            return (r.accessibilityName,purpose)
+        case .screen:
+            let purpose = safari && r.policy.needsScreen ? "Read the Docs canvas and transcribe Safari audio in a session." :
+                safari ? "Transcribe all audible Safari tabs during a session." : "Read the Google Docs canvas with on-device OCR."
+            return (safari ? "Screen & System Audio Recording" : "Screen Recording",purpose)
+        case .microphone:
+            return ("Microphone",meet ? "Transcribe your side of Meet while unmuted." : "Transcribe your voice during a mic session.")
+        case .speech:
+            return ("Speech Recognition","Use on-device Apple Speech for English transcripts.")
+        }
+    }
+
+    private func grant(_ kind: SetupAccess.Kind) -> some View {
+        let (name,purpose) = permissionLabel(kind)
+        let state = r.accessState(kind)
+        return HStack(spacing:10) {
+            VStack(alignment:.leading,spacing:2) {
                 Text(name).fontWeight(.medium)
-                Text(purpose).font(.system(size: 12)).foregroundStyle(quiet).fixedSize(horizontal: false, vertical: true)
+                Text(purpose).font(.system(size:12)).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
             }
             Spacer()
-            if allowed {
-                Label("Allowed", systemImage: "checkmark").font(.system(size: 12)).foregroundStyle(green)
+            if state == .available {
+                Label("Allowed",systemImage:"checkmark").font(.system(size:12)).foregroundStyle(green)
+            } else if state == .restricted {
+                Text("Restricted").font(.system(size:12)).foregroundStyle(.orange)
+            } else if r.requesting && r.permissionQueue.first == kind {
+                ProgressView().controlSize(.small)
             } else {
-                Button("Allow…") { r.requestAccess(screen: screen) }.accessibilityLabel("Allow " + name)
+                Button(state == .denied || r.alreadyAsked(kind) ? "Open Settings…" : "Allow…") {
+                    r.requestPermission(kind)
+                }.accessibilityLabel((state == .denied ? "Open Settings for " : "Allow ") + name)
             }
-        }.padding(.vertical, 5)
+        }.padding(.vertical,6)
     }
     @ViewBuilder private var permissions: some View {
-        if r.policy.needsAccess {
+        if !r.accessChecklist.isEmpty {
             Divider().padding(.vertical, 13)
-            heading("Permissions").padding(.bottom, 4)
-            let visibleReplies = r.policy.readChatGPT || (r.policy.collectReplies && r.policy.claudeDesktop)
-            grant(r.accessibilityName, purpose: visibleReplies
-                  ? "Read selected writing fields and match visible desktop replies."
-                  : "Accessibility for edits in selected app and web fields.", screen: false, allowed: r.access)
-            if r.policy.docs && r.policy.vision {
-                grant("Screen Recording", purpose: "Tests this window, then reads active Docs edits. No audio.", screen: true, allowed: r.screens)
-                if r.screens && r.access && r.docsCheck != .ready {
-                    HStack {
-                        if r.docsCheck.failed {
-                            Text(r.docsCheck.label).foregroundStyle(.orange)
-                            Spacer()
-                            Button("Retry test") { r.retryDocsTest() }
-                            Button("Restart & check") { r.restartForPermissions() }
-                        } else {
-                            ProgressView().controlSize(.small)
-                            Text("If macOS asks about direct window access, choose Allow for Docs.")
-                                .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
-                        }
-                    }.font(.system(size:12)).controlSize(.small).padding(.vertical,4)
+            HStack {
+                heading("Permissions")
+                Spacer()
+                if !r.diagnosticMode {
+                    Text(r.pendingAccess.isEmpty ? "All set" : "\(r.accessChecklist.count-r.pendingAccess.count) of \(r.accessChecklist.count) allowed")
+                        .foregroundStyle(r.pendingAccess.isEmpty ? green : quiet).font(.caption)
                 }
+            }.padding(.bottom,4)
+            if r.policy.manualAudio == true {
+                Text("You can grant audio access later when you start transcription.")
+                    .font(.caption).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true).padding(.bottom,4)
+            }
+            ForEach(r.accessChecklist,id:\.self) { kind in grant(kind) }
+            if let next = r.permissionQueue.first {
+                Text("Allow \(permissionLabel(next).0) in macOS, then return here to continue.")
+                    .font(.callout).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true).padding(.vertical,5)
+            }
+            if r.policy.needsScreen && r.screens && r.access && r.docsCheck != .ready && r.docsCheck != .idle {
+                HStack {
+                    if r.docsCheck.failed {
+                        Text(r.docsCheck.label).foregroundStyle(.orange)
+                        Spacer()
+                        Button("Retry test") { r.retryDocsTest() }
+                        Button("Restart & check") { r.restartForPermissions() }
+                    } else {
+                        ProgressView().controlSize(.small)
+                        Text(r.diagnosticMode ? "Checking Docs capture…" : "Checking Docs capture. Other sources are ready to start.")
+                            .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+                    }
+                }.font(.system(size:12)).controlSize(.small).padding(.vertical,4)
             }
             if r.showRecovery {
                 VStack(alignment:.leading,spacing:6) {
@@ -203,12 +242,14 @@ struct Dashboard: View {
                             NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
                         }.help(Bundle.main.bundlePath)
                         Button("Restart & check") { r.restartForPermissions() }
+                        if !r.diagnosticMode {
+                            Button("Refresh access…") { resetSelection = r.missingAccess }
+                        }
                     }.controlSize(.small)
                 }.padding(.top,5)
             }
         }
     }
-
     private func testPreview(_ result: DiagnosticReport) -> some View {
         let items = result.preview
         return Grid(alignment:.leading,horizontalSpacing:18,verticalSpacing:8) {
@@ -426,18 +467,18 @@ struct Dashboard: View {
                 : "Save new prompts and drafts without agent replies."
         case .agents:
             let sources = policy.claudeDesktop
-                ? "Save replies from selected coding sessions and open Claude chats, including replies that finish while you use another app."
-                : "Save final replies from selected local coding sessions."
+                ? "Save public updates and replies from selected coding sessions and open Claude chats."
+                : "Save public updates and replies from selected local coding sessions."
             return policy.chats ? "Visible ChatGPT replies are off. " + sources : sources
         case .withChatGPT:
-            return "Save replies with their prompts. Write checks open ChatGPT chats in the background and catches up when you reopen a chat in the same window."
+            return "Save prompts, visible progress and final answers. CLIs work in any folder. Desktop apps can also capture unsent drafts. Reopen a ChatGPT thread in the same window to catch up."
         }
     }
     private var replyPicker: some View {
         VStack(alignment:.leading,spacing:7) {
             heading("Agent replies")
             Picker("Agent replies",selection:$r.policy.replyScope) {
-                ForEach(r.policy.replyScopes,id:\.self) { scope in
+                ForEach(r.policy.replyScopes.filter { $0 != .withChatGPT || offered?.readChatGPT != false },id:\.self) { scope in
                     Text(replyLabel(scope)).tag(scope)
                 }
             }.pickerStyle(.segmented).labelsHidden()
@@ -458,126 +499,239 @@ struct Dashboard: View {
             }
         }.font(.system(size:12)).foregroundStyle(quiet)
     }
+    private func chooseSetup() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        panel.title = "Import setup"
+        panel.prompt = "Import"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        r.importSetup(url)
+    }
+
+    private func shareSetup() {
+        let panel = NSSavePanel()
+        panel.title = "Save setup file"
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "DiffData-setup.json"
+        let name = NSTextField(string:r.setupFile?.name ?? "Research writing")
+        name.frame.size.width = 260
+        name.placeholderString = "Project name"
+        let fields = NSStackView(views:[NSTextField(labelWithString:"Project name"),name])
+        fields.spacing = 8
+        fields.frame.size = NSSize(width:370,height:34)
+        name.widthAnchor.constraint(equalToConstant:245).isActive = true
+        panel.accessoryView = fields
+        panel.message = "Share the selected sources and reply settings. The file leaves out writing, earlier chat access, login, permissions and export choices."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try r.writeSetup(name:name.stringValue,to:url)
+            r.setupMessage = "Saved " + url.lastPathComponent
+        } catch {
+            r.setupMessage = (error as? SetupFile.Issue)?.errorDescription ?? "Couldn’t save the setup. Choose a writable location."
+        }
+    }
+
+    private var setupActions: some View {
+        VStack(alignment:.leading,spacing:8) {
+            HStack(spacing:10) {
+                Button { chooseSetup() } label: { Label("Import setup…",systemImage:"square.and.arrow.down") }
+                Button { shareSetup() } label: { Label("Save setup…",systemImage:"square.and.arrow.up") }
+                    .disabled(!r.policy.canStart)
+                Spacer()
+                if r.setupFile != nil {
+                    Button("Clear setup") { r.clearSetup() }.help("Keep selected sources and show all available options")
+                } else {
+                    Text("Or drop a JSON file here").font(.caption).foregroundStyle(quiet)
+                }
+            }.disabled(!r.mayEditSetup)
+            if let message = r.setupMessage { Text(verbatim:message).font(.callout).fixedSize(horizontal:false,vertical:true) }
+            if let file = r.setupFile {
+                Text(verbatim:file.name).font(.headline).lineLimit(2)
+                Text(file.focus ? "Evaluation only. New records start excluded from export and expire locally after seven days." :
+                    "Uncheck any sources you want to leave out. Writing can include unsent drafts.")
+                    .foregroundStyle(quiet).font(.callout).fixedSize(horizontal:false,vertical:true)
+                if r.activeProject && !r.entries.isEmpty {
+                    Text("Existing records and export selections stay in this project.").font(.caption).foregroundStyle(quiet)
+                }
+            } else {
+                Text("Choose what to collect. New writing can include unsent drafts.").foregroundStyle(quiet)
+            }
+            if let warning = r.refreshWarning { Text(warning).font(.callout).foregroundStyle(.orange) }
+            else if r.changedIdentity && r.showRecovery {
+                Text("If macOS still shows the previous build as approved, use Refresh access below.").font(.callout).foregroundStyle(quiet)
+            }
+        }.padding(.bottom,11)
+    }
+
+    private var addSource: some View {
+        Menu {
+            Button("Add app…") { chooseApp() }
+            Button("Add site…") { site = ""; addingSite = true }
+        } label: { Label("Add",systemImage:"plus") }
+        .menuStyle(.borderlessButton).fixedSize()
+        .popover(isPresented:$addingSite) {
+            VStack(alignment:.leading,spacing:10) {
+                Text("Add a writing site").font(.headline)
+                Text("Only editable fields on this HTTPS host will be eligible.").font(.caption)
+                TextField("editor.example.org",text:$site).frame(width:290)
+                HStack {
+                    Button("Cancel") { addingSite = false }
+                    Spacer()
+                    Button("Add site") {
+                        r.policy.domains.insert(site.lowercased())
+                        addingSite = false
+                    }.disabled(!Policy.allowedSite(site.lowercased()) || ["app.slack.com","docs.google.com"].contains(site.lowercased()))
+                }
+            }.padding(18)
+        }
+    }
+
+    private var offered: Policy? { r.setupFile?.offered }
+    private var appChoices: [String:String] {
+        if let offered { return offered.apps }
+        return Policy.supportedApps.merging(r.policy.apps) { known,_ in known }
+    }
+
+    private var sources: some View {
+        VStack(alignment:.leading,spacing:0) {
+            HStack {
+                heading("Sources")
+                Spacer()
+                if r.canChooseCodingAgents {
+                    Button("Coding agents only") { r.chooseCodingAgents() }
+                        .font(.system(size:12)).buttonStyle(.link)
+                        .help("Select both CLIs and both desktop apps, including new prompts, visible updates and replies")
+                }
+                Button(anyMissing ? "Select all" : "Clear all") { setAll(anyMissing) }
+                    .font(.system(size:12)).buttonStyle(.plain)
+                if offered == nil { addSource }
+            }.padding(.bottom,11)
+            LazyVGrid(columns:Array(repeating:GridItem(.flexible(),alignment:.leading),count:3),alignment:.leading,spacing:11) {
+                if appChoices[Policy.slackID] != nil { appToggle(Policy.slackID) }
+                if offered?.slackWeb != false { sourceToggle("Slack web",.slackWeb,$r.policy.slackWeb) }
+                if offered?.docs != false {
+                    sourceToggle("Google Docs",.docs,Binding(get:{ r.policy.docs },set:{ on in
+                        r.policy.docs = on
+                        if on { r.policy.vision = offered?.vision ?? true }
+                    }))
+                }
+                if appChoices[Policy.codexID] != nil { appToggle(Policy.codexID) }
+                ForEach(Tool.allCases.filter { offered?.tools.contains($0) != false },id:\.self) { tool in
+                    sourceToggle(tool.rawValue,.tool(tool),Binding(get:{ r.policy.tools.contains(tool) },set:{
+                        if $0 { r.policy.tools.insert(tool) } else { r.policy.tools.remove(tool) }
+                    }))
+                }
+                ForEach(appChoices.keys.filter { ![Policy.codexID,Policy.slackID].contains($0) }.sorted(),id:\.self) { key in
+                    appToggle(key)
+                }
+                ForEach((offered?.domains ?? r.policy.domains).sorted(),id:\.self) { host in
+                    sourceToggle(host,.site(host),Binding(get:{ r.policy.domains.contains(host) },set:{
+                        if $0 { r.policy.domains.insert(host) } else { r.policy.domains.remove(host) }
+                    })).lineLimit(1).help(host)
+                }
+            }.toggleStyle(CheckStyle())
+            if r.policy.apps.keys.contains(where:Policy.isSignal) {
+                Text("Signal saves new writing in the focused message box, including unsent drafts.")
+                    .font(.system(size:12)).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true).padding(.top,9)
+            }
+            if r.policy.chats && !r.policy.collectReplies {
+                Text(r.policy.tools.contains(.codex) ? "Capture desktop drafts and new user prompts from local Codex sessions." : "Capture drafts in the Codex desktop app.")
+                    .font(.system(size:12)).foregroundStyle(quiet).padding(.top,9)
+            }
+            if r.policy.docs && offered?.vision != false {
+                Toggle("Read the Google Docs canvas with on-device OCR",isOn:$r.policy.vision)
+                    .toggleStyle(CheckStyle()).padding(.top,11)
+            }
+            if offered == nil || offered?.manualAudio == true {
+                Toggle("Safari and voice transcripts",isOn:Binding(
+                    get:{ r.policy.manualAudio == true },set:{ r.policy.manualAudio = $0 ? true : nil }))
+                    .toggleStyle(CheckStyle()).padding(.top,11)
+                if r.policy.manualAudio == true {
+                    Picker("Prepare access for",selection:Binding(get:{ r.audioPreparation },set:r.prepareAudio)) {
+                        ForEach([AudioMode.meet,.safari,.voice],id:\.self) { mode in Text(mode.rawValue).tag(mode) }
+                    }.pickerStyle(.menu).fixedSize().padding(.leading,21).padding(.top,5)
+                }
+                Text("Start each session manually. Audio stays off until you confirm.")
+                    .foregroundStyle(quiet).font(.system(size:12)).padding(.leading,21).padding(.top,3)
+            }
+        }
+    }
+
     var setup: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment:.leading,spacing:0) {
             if r.refreshingAccess {
                 HStack(spacing:8) {
                     ProgressView().controlSize(.small)
-                    Text("Refreshing missing access for this installation…").font(.system(size:13))
+                    Text("Refreshing missing access for this installation…")
                 }.padding(.bottom,13)
-            } else if r.showRecovery {
-                HStack(spacing:12) {
-                    Text(r.refreshWarning ?? (r.changedIdentity
-                        ? "macOS may still show the previous version as approved. If the switches are on, refresh access for this update."
-                        : "If access is already on in System Settings, try Restart & check. If it still fails, refresh access."))
-                        .font(.system(size:13)).fixedSize(horizontal:false,vertical:true)
-                    Spacer(minLength:0)
-                    Button("Refresh access…") { resetSelection = r.missingAccess }
-                }.padding(.bottom,13)
-            } else {
-                Text(r.repairSetup ? "Check your sources and access. Recording stays off until you confirm." : "Choose what to collect. New writing can include unsent drafts.")
-                    .foregroundStyle(quiet).font(.system(size: 13)).padding(.bottom, 15)
-            }
+            } else { setupActions }
             Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if r.policy.hasAgents {
-                        replyPicker
-                        Divider().padding(.vertical,12)
-                    }
-                    HStack {
-                        heading("Sources")
-                        Spacer()
-                        Button(anyMissing ? "Select all" : "Clear all") { setAll(anyMissing) }
-                            .font(.system(size: 12)).buttonStyle(.plain)
-                        Menu {
-                            Button("Add app…") { chooseApp() }
-                            Button("Add site…") { site = ""; addingSite = true }
-                        } label: { Label("Add", systemImage: "plus") }
-                        .menuStyle(.borderlessButton).fixedSize()
-                        .popover(isPresented: $addingSite) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Add a writing site").font(.headline)
-                                Text("Only editable fields on this HTTPS host will be eligible.").font(.caption)
-                                TextField("editor.example.org", text: $site).frame(width: 290)
-                                HStack {
-                                    Button("Cancel") { addingSite = false }
-                                    Spacer()
-                                    Button("Add site") {
-                                        r.policy.domains.insert(site.lowercased())
-                                        addingSite = false
-                                    }.disabled(!Policy.allowedSite(site.lowercased()) || ["app.slack.com","docs.google.com"].contains(site.lowercased()))
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment:.leading,spacing:0) {
+                        sources.id("sources")
+                        if r.policy.hasAgents && offered?.collectReplies != false {
+                            Divider().padding(.vertical,12)
+                            replyPicker
+                        }
+                        permissions.id("permissions")
+                        Divider().padding(.vertical,13)
+                        VStack(alignment:.leading,spacing:9) {
+                            Toggle("Open at login until the project ends",isOn:$r.openAtLogin)
+                            if r.policy.needsScreen && r.setupFile?.focus != true {
+                                Toggle("Include labeled Google Docs estimates in the export",isOn:$r.includeEstimates)
+                                    .help("Estimates may include other people’s edits. You can exclude them in Review.")
+                                if r.includeEstimates {
+                                    Text("Estimates can include a collaborator’s edits.").foregroundStyle(quiet).font(.caption).padding(.leading,21)
                                 }
-                            }.padding(18)
-                        }
-                    }.padding(.bottom, 11)
-                    LazyVGrid(columns: [GridItem(.flexible(),alignment:.leading), GridItem(.flexible(),alignment:.leading), GridItem(.flexible(),alignment:.leading)], alignment:.leading, spacing: 11) {
-                        appToggle("com.tinyspeck.slackmacgap")
-                        sourceToggle("Slack web", .slackWeb, $r.policy.slackWeb)
-                        sourceToggle("Google Docs", .docs, $r.policy.docs)
-                        appToggle("com.openai.codex")
-                        ForEach(Tool.allCases, id: \.self) { tool in
-                            sourceToggle(tool.rawValue, .tool(tool), Binding(get: { r.policy.tools.contains(tool) }, set: {
-                                if $0 { r.policy.tools.insert(tool) } else { r.policy.tools.remove(tool) }
-                            }))
-                        }
-                        ForEach(Policy.defaults.merging(r.policy.apps) { _, new in new }.keys.filter { !["com.openai.codex","com.tinyspeck.slackmacgap"].contains($0) }.sorted(), id: \.self) { key in
-                            appToggle(key)
-                        }
-                        ForEach(r.policy.domains.sorted(), id: \.self) { host in
-                            sourceToggle(host, .site(host), Binding(get: { r.policy.domains.contains(host) }, set: { if !$0 { r.policy.domains.remove(host) } })).lineLimit(1).help(host)
-                        }
-                    }.toggleStyle(CheckStyle())
-                    if r.policy.chats && !r.policy.collectReplies {
-                        Text(r.policy.tools.contains(.codex) ? "Capture desktop drafts and new user prompts from local Codex sessions." : "Capture drafts in the Codex desktop app.")
-                            .font(.system(size:12)).foregroundStyle(quiet).padding(.top,9)
-                    } else if !r.policy.chats && r.policy.tools.contains(.codex) {
-                        Text("Select Codex chats to capture desktop chat messages.").font(.system(size:12)).foregroundStyle(quiet).padding(.top,9)
-                    }
-                    if r.policy.docs {
-                        Toggle("Read the Google Docs canvas with on-device OCR",isOn:$r.policy.vision)
-                            .toggleStyle(CheckStyle()).padding(.top,11)
-                    }
-                    Toggle("Safari and voice transcripts",isOn:Binding(
-                        get:{ r.policy.manualAudio == true },set:{ r.policy.manualAudio = $0 ? true : nil }))
-                        .toggleStyle(CheckStyle()).padding(.top,11)
-                    Text("Start each session manually. Audio stays off until you confirm.")
-                        .foregroundStyle(quiet).font(.system(size:12)).padding(.leading,21).padding(.top,3)
-                    permissions
-                    Divider().padding(.vertical, 13)
-                    VStack(alignment: .leading, spacing: 9) {
-                        Toggle("Open at login until the project ends", isOn: $r.openAtLogin)
-                        if r.policy.vision && r.policy.docs {
-                            Toggle("Include labeled Google Docs estimates in the export", isOn: $r.includeEstimates)
-                                .help("Estimates may include other people’s edits. You can exclude them in Review.")
-                        }
-                    }.toggleStyle(CheckStyle())
-                    if r.policy.vision && r.policy.docs && r.includeEstimates {
-                        Text("Estimates can include a collaborator’s edits.").foregroundStyle(quiet).font(.system(size: 12)).padding(.leading, 21).padding(.top, 4)
-                    }
-                }.padding(.trailing, 6).padding(.vertical, 12)
+                            }
+                        }.toggleStyle(CheckStyle())
+                    }.padding(.trailing,6).padding(.vertical,12)
+                }
+                .onAppear {
+                    if !r.permissionQueue.isEmpty { proxy.scrollTo("permissions",anchor:.top) }
+                }
+                .onChange(of:accessScroll) { _,_ in proxy.scrollTo("permissions",anchor:.top) }
+                .onChange(of:r.setupFile) { _,_ in proxy.scrollTo("sources",anchor:.top) }
+            }
+            if r.setupFile != nil {
+                Toggle("I have permission to collect from the selected sources.",isOn:$r.approvedSetup)
+                    .toggleStyle(CheckStyle()).padding(.vertical,10)
             }
         }
+        .contentShape(Rectangle())
+        .dropDestination(for:URL.self) { urls,_ in
+            guard urls.count == 1, let url = urls.first, url.isFileURL else { return false }
+            return r.importSetup(url)
+        } isTargeted: { hoveringSetup = $0 }
+        .overlay { if hoveringSetup { RoundedRectangle(cornerRadius:8).stroke(Color.accentColor,lineWidth:2).allowsHitTesting(false) } }
     }
     private var anyMissing: Bool {
-        !r.policy.docs || !r.policy.slackWeb || r.policy.manualAudio != true || !r.policy.tools.isSuperset(of: Tool.allCases) ||
-            !Set(r.policy.apps.keys).isSuperset(of: Policy.defaults.keys)
+        if let p = offered {
+            return Set(p.apps.keys) != Set(r.policy.apps.keys) || p.tools != r.policy.tools ||
+                p.domains != r.policy.domains || p.docs != r.policy.docs || p.slackWeb != r.policy.slackWeb ||
+                p.manualAudio != r.policy.manualAudio
+        }
+        return !r.policy.docs || !r.policy.slackWeb || r.policy.manualAudio != true || !r.policy.tools.isSuperset(of:Tool.allCases) ||
+            !Set(r.policy.apps.keys).isSuperset(of:appChoices.keys)
     }
     private func setAll(_ on: Bool) {
         if on {
-            r.policy.apps.merge(Policy.defaults) { current,_ in current }
-            r.policy.tools = Set(Tool.allCases)
+            if let p = offered {
+                r.policy.apps = p.apps; r.policy.domains = p.domains; r.policy.tools = p.tools
+                r.policy.docs = p.docs; r.policy.slackWeb = p.slackWeb; r.policy.manualAudio = p.manualAudio
+                if !p.vision { r.policy.vision = false }
+            } else {
+                r.policy.apps = appChoices; r.policy.tools = Set(Tool.allCases)
+                r.policy.docs = true; r.policy.slackWeb = true; r.policy.manualAudio = true
+            }
         } else {
-            r.policy.agentReplies = nil
-            r.policy.visibleChatGPT = nil
-            r.policy.earlierChatGPT = nil
-            r.policy.apps.removeAll()
-            r.policy.domains.removeAll()
-            r.policy.tools.removeAll()
+            r.policy.replyScope = .off
+            r.policy.apps.removeAll(); r.policy.domains.removeAll(); r.policy.tools.removeAll()
+            r.policy.docs = false; r.policy.slackWeb = false; r.policy.manualAudio = nil
         }
-        r.policy.docs = on; r.policy.slackWeb = on
-        r.policy.manualAudio = on ? true : nil
-        r.refreshPermissions()
     }
     func sourceToggle(_ label: String, _ key: SourceKey, _ selected: Binding<Bool>) -> some View {
         Toggle(isOn:selected) {
@@ -591,13 +745,16 @@ struct Dashboard: View {
         }
     }
     func appToggle(_ key: String) -> some View {
-        let label = Policy.defaults[key] ?? r.policy.apps[key] ?? key
+        let label = appChoices[key] ?? key
         return sourceToggle(label, .app(key), Binding(get: { r.policy.apps[key] != nil }, set: { r.policy.apps[key] = $0 ? label : nil }))
             .lineLimit(1).help(key)
     }
     var project: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let project = r.project {
+                if let file = project.setupFile {
+                    Text(verbatim:file.name + (file.focus ? " · Evaluation only · 7 days" : "")).font(.headline)
+                }
                 Text("Started " + project.created.formatted(date: .long, time: .shortened)).font(.system(size: 12)).foregroundStyle(quiet)
             }
             Divider().padding(.top, 16)
@@ -620,6 +777,9 @@ struct Dashboard: View {
                 }
                 if let hook = r.codexHookNote, r.policy.readChatGPT {
                     Text(hook).font(.system(size:12)).foregroundStyle(quiet).padding(.top,6)
+                }
+                if let status = r.claudeChatStatus, r.live {
+                    Text("Claude · " + status).font(.system(size:12)).foregroundStyle(quiet).padding(.top,6)
                 }
                 if let note = r.lastDesktopNote, r.policy.collectReplies {
                     Text(note).font(.system(size:12)).foregroundStyle(quiet).padding(.top,6)
@@ -652,12 +812,12 @@ struct Dashboard: View {
             }
             HStack {
                 Button("Review records") { r.reviewingTranscripts = false; r.reviewing = true }.disabled(r.entries.isEmpty)
-                if r.policy.readEarlierChatGPT || r.entries.contains(where:{ $0.method.isReply }) {
+                if r.hasAgentReview {
                     Button("Agent transcripts") { r.reviewingTranscripts = true; r.reviewing = true }
                 }
                 Spacer()
                 if r.mode != .finished {
-                    if r.policy.chats && !r.policy.readEarlierChatGPT && !r.entries.contains(where:{ $0.method.isReply }) {
+                    if r.policy.chats && !r.hasAgentReview {
                         Text(r.policy.readChatGPT ? "ChatGPT desktop replies · On" : "ChatGPT desktop replies · Off")
                             .font(.system(size:12,weight:.medium)).foregroundStyle(ink)
                     }
@@ -666,23 +826,42 @@ struct Dashboard: View {
             }.padding(.vertical, 15)
         }
     }
+    private func startProject() {
+        r.confirmSetup()
+        if r.live && r.loginWarning == nil && r.policy.manualAudio != true && !r.policy.needsScreen {
+            dismissWindow(id:"writing")
+        }
+    }
     @ViewBuilder var footer: some View {
         HStack(spacing: 12) {
             if settingUp {
-                if r.project != nil {
-                    Button("Cancel") { r.cancelSetup() }
-                    if r.setupMissing, let hint = r.grantHint {
-                        Text(hint).font(.system(size:11)).foregroundStyle(quiet).fixedSize(horizontal: false,vertical: true)
+                if r.project != nil { Button("Cancel") { r.cancelSetup() } }
+                if !r.permissionQueue.isEmpty {
+                    Button("Stop guide") { r.stopPermissionGuide() }
+                    Spacer()
+                    Text("Waiting for macOS approval…").foregroundStyle(quiet).font(.callout)
+                } else if r.pendingAccess.contains(where:{ r.accessState($0) == .needed }) {
+                    if r.mayStart {
+                        Button(startLabel) { startProject() }
                     }
+                    Spacer()
+                    Button("Set up permissions…") {
+                        accessScroll += 1
+                        r.guidePermissions()
+                    }.buttonStyle(MainButtonStyle()).disabled(!r.mayEditSetup)
                 } else {
-                    Text(!r.policy.canStart ? "Choose at least one source." : !r.mayStart ? (r.grantHint ?? "Recording is unavailable.") : "Export from the menu bar when done.")
-                        .font(.system(size:12)).foregroundStyle(quiet)
+                    if !r.pendingAccess.isEmpty {
+                        Button("Review access…") { accessScroll += 1 }
+                    } else if !r.policy.canStart || !r.mayStart {
+                        Text(!r.policy.canStart ? "Choose at least one source." : (r.grantHint ?? "Review setup."))
+                            .font(.system(size:12)).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+                    } else if r.project == nil {
+                        Text("Export from the menu bar when done.").font(.system(size:12)).foregroundStyle(quiet)
+                    }
+                    Spacer()
+                    Button(startLabel) { startProject() }
+                        .buttonStyle(MainButtonStyle()).disabled(!r.mayStart).opacity(r.mayStart ? 1 : 0.48)
                 }
-                Spacer()
-                Button(startLabel) {
-                    r.confirmSetup()
-                    if r.live && r.loginWarning == nil && r.policy.manualAudio != true { dismissWindow(id: "writing") }
-                }.buttonStyle(MainButtonStyle()).disabled(!r.mayStart).opacity(r.mayStart ? 1 : 0.48)
             } else if r.mode == .finished {
                 Button("Export again…") { r.export() }.disabled(!r.canExport)
                 Spacer()
@@ -778,17 +957,21 @@ struct Dashboard: View {
                 if let updates = record.first.allUpdates {
                     ForEach(updates.indices,id:\.self) { index in
                         let recovered = record.first.recoveredUpdates != nil && record.first.progressMessages?.contains(updates[index]) != true
-                        Text("Update \(index+1)" + (recovered ? " · From chat history" : "")).font(.caption).foregroundStyle(quiet)
+                        Text("Progress \(index+1)" + (recovered ? " · From chat history" : "")).font(.caption).foregroundStyle(quiet)
                         Text(verbatim:updates[index]).textSelection(.enabled)
                             .fixedSize(horizontal:false,vertical:true).foregroundStyle(selected > 0 ? ink : quiet)
                     }
-                    Text("Final answer").font(.caption).foregroundStyle(quiet)
+                    HStack {
+                        Text("Final answer").foregroundStyle(quiet)
+                        Spacer()
+                        CopyFullReplyButton(recorder:r,id:record.id).disabled(selected == 0)
+                    }.font(.caption)
                 }
                 Text(verbatim:record.preview).textSelection(.enabled)
                     .fixedSize(horizontal:false,vertical:true)
                     .foregroundStyle(selected > 0 ? ink : quiet)
                 if let preview = r.pendingChatPreview(record.id) {
-                    Text("ChatGPT reply · Live preview").font(.caption).foregroundStyle(quiet)
+                    Text(WritingRecord.clientName(record.source) + " · In progress").font(.caption).foregroundStyle(quiet)
                     Text(verbatim:preview).textSelection(.enabled).foregroundStyle(ink)
                         .fixedSize(horizontal:false,vertical:true)
                 }
@@ -860,6 +1043,10 @@ struct Dashboard: View {
     @ViewBuilder private var transcriptReview: some View {
         let transcripts = r.transcripts
         let selected = transcripts.first(where:{ $0.id == chosenTranscript }) ?? transcripts.first
+        if !r.replySummary.isEmpty {
+            Text(r.replySummary).font(.caption.monospacedDigit()).foregroundStyle(quiet)
+                .fixedSize(horizontal:false,vertical:true).padding(.vertical,6)
+        }
         if let chat = selected {
             HStack {
                 Picker("Conversation",selection:Binding(get:{ chat.id },set:{ chosenTranscript = $0 })) {
@@ -869,7 +1056,8 @@ struct Dashboard: View {
                 }.labelsHidden().lineLimit(1).frame(maxWidth:.infinity,alignment:.leading).disabled(r.pagingChat != nil)
                 Text("\(chat.turns.count) prompts · \(chat.replyCount) replies").font(.callout).foregroundStyle(quiet)
             }.padding(.vertical,7)
-            if case let .chat(id) = chat.id, r.live, r.policy.readEarlierChatGPT {
+            if case let .chat(id) = chat.id, chat.turns.first?.records.first?.source == Policy.chatName,
+               r.live, r.policy.readEarlierChatGPT {
                 HStack {
                     if r.pagingChat != nil {
                         Button("Cancel scan") { r.cancelOlderPages() }
@@ -883,18 +1071,29 @@ struct Dashboard: View {
         }
         ScrollView {
             LazyVStack(alignment:.leading,spacing:0) {
-                earlierMessages(selected)
+                if r.live, r.policy.claudeDesktop, r.policy.collectReplies, let preview = r.claudePreview {
+                    Text("Claude desktop · In progress").font(.caption.bold()).foregroundStyle(quiet)
+                        .padding(.top,10)
+                    Text(verbatim:preview).textSelection(.enabled).fixedSize(horizontal:false,vertical:true)
+                        .padding(.vertical,8)
+                    Divider()
+                }
+                if selected == nil || selected?.id == .unlinked ||
+                    selected?.turns.first?.records.first?.source == Policy.chatName {
+                    earlierMessages(selected)
+                }
                 if let chat = selected {
                     if chat.id == .unlinked {
-                        Text("These pairs haven't been linked to a conversation. They may be from different chats.")
+                        Text("These exchanges may be from different chats.")
                             .font(.callout).foregroundStyle(quiet).padding(.vertical,8)
                     }
                     ForEach(chat.turns) { group in
                         turnRow(group)
                         Divider()
                     }
-                } else {
-                    Text("No matched replies yet. Open a recorded chat in ChatGPT or read its local export.")
+                } else if r.claudePreview == nil {
+                    Text(r.live ? "Waiting for the next agent exchange. Desktop drafts appear in All records." :
+                         "No matching agent exchanges yet. Resume recording to collect new replies.")
                         .foregroundStyle(quiet).padding(.vertical,14)
                 }
             }
@@ -978,7 +1177,11 @@ struct Dashboard: View {
 
 struct AudioSetup: View {
     @ObservedObject var r: Recorder
-    @State private var mode = AudioMode.safari
+    @State private var mode: AudioMode
+    init(r: Recorder) {
+        self.r = r
+        _mode = State(initialValue:r.audioPreparation)
+    }
     @State private var consent = false
     @Environment(\.dismiss) private var dismiss
     var body: some View {

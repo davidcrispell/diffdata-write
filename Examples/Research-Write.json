@@ -1,0 +1,10 @@
+{
+  "format": "diffdata-write-setup/1",
+  "name": "Research writing",
+  "sources": [
+    "docs", "signal", "slack", "slack_web", "chat", "codex_cli",
+    "claude_desktop", "claude_code", "audio"
+  ],
+  "ocr": true,
+  "replies": "withChatGPT"
+}

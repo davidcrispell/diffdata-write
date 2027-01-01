@@ -4,7 +4,7 @@ import Darwin
 // A test has one explicitly selected input. No histories, URLs, terminal
 // readers, login item or transcript fallback can contribute to this result.
 enum TestSource: String, Codable, CaseIterable {
-    case codex = "Codex chats", slack = "Slack", docs = "Google Docs"
+    case codex = "Codex chats", slack = "Slack", signal = "Signal", docs = "Google Docs"
 
     case claude = "Claude", notes = "Notes", pages = "Pages", textEdit = "TextEdit"
 
@@ -20,6 +20,7 @@ enum TestSource: String, Codable, CaseIterable {
         switch self {
         case .codex: return "Codex.jsonl"
         case .slack: return "Slack.jsonl"
+        case .signal: return "Signal.jsonl"
         case .docs: return "GoogleDocs.jsonl"
         case .claude: return "Claude.jsonl"
         case .notes: return "Notes.jsonl"
@@ -29,7 +30,7 @@ enum TestSource: String, Codable, CaseIterable {
     }
     var policy: Policy {
         var p = Policy()
-        p.apps = Policy.defaults.filter { $0.value == rawValue }
+        p.apps = Policy.supportedApps.filter { $0.value == rawValue }
         p.docs = self == .docs
         p.vision = p.docs
         p.slackWeb = false

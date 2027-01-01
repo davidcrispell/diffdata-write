@@ -5,6 +5,7 @@ import plistlib
 import subprocess
 import tempfile
 import shutil
+import zipfile
 
 base = Path(__file__).resolve().parents[1]
 source = (base / "start").read_text()
@@ -49,7 +50,44 @@ with tempfile.TemporaryDirectory(dir=base/'build',prefix='tmp-install-') as tmp:
     subprocess.run(['/usr/bin/codesign','--verify','--strict',str(app)],check=True)
     assert plistlib.loads((app/'Contents/Info.plist').read_bytes())==plistlib.loads((base/'Info.plist').read_bytes())
     before=app.stat().st_ino
+    helper=app/'Contents/Helpers/whisper-cli'
+    resources=app/'Contents/Resources'
+    assert os.access(helper,os.X_OK) and (resources/'ggml-base.en.bin').stat().st_size>100_000_000
+    assert all((resources/name).stat().st_size for name in ('jfk.wav','Whisper-LICENSE.txt'))
+    # Use a tiny incomplete package first. The existing copy must survive.
+    cache=test/'build/DiffDataWrite.zip'
+    good=test/'verified.zip'
+    cache.rename(good)
+    bundle='DiffData Write.app/Contents/'
+    with zipfile.ZipFile(cache,'w') as broken:
+        broken.writestr(bundle+'Info.plist',(base/'Info.plist').read_bytes())
+        for name in ['Helpers/whisper-cli','Resources/jfk.wav','Resources/Whisper-LICENSE.txt']:
+            broken.writestr(bundle+name,'placeholder')
+    assert run('--install-only',code=1)==[] and app.stat().st_ino==before
+    # A source checkout can repair the cache. Only the rebuild invocation is
+    # stubbed here. The staged application and its signed helper are real.
+    shutil.copy2(base/'Info.plist',test/'Info.plist')
+    builder=test/'build.sh'
+    builder.write_text('#!/bin/bash\nset -eu\necho rebuild >> "$log"\ncp verified.zip build/DiffDataWrite.zip\n')
+    builder.chmod(0o700)
+    assert run('--install-only')==['rebuild'] and app.stat().st_ino==before
+    assert run('--install-only')==[] and app.stat().st_ino==before
+    manifest=plistlib.loads((base/'Info.plist').read_bytes())
+    manifest['CFBundleVersion']=str(int(manifest['CFBundleVersion'])+1)
+    (test/'Info.plist').write_bytes(plistlib.dumps(manifest))
+    assert run('--install-only')==['rebuild'] and app.stat().st_ino==before
+    shutil.copy2(base/'Info.plist',test/'Info.plist')
+    print("PASS · bundled Whisper, incomplete package rejection, missing-model and stale-build repair, cache reuse")
     assert run()==['check-stopped',launch+' --reinstall']
+    invitation=folder/'Research setup.json'
+    invitation.write_text((base/'Examples/Research-Focus.json').read_text())
+    assert run('--config',str(invitation))==['check-stopped',launch+' --reinstall --config '+str(invitation)]
+    assert run('--config',os.path.relpath(invitation))==['check-stopped',launch+' --reinstall --config '+str(Path.cwd()/os.path.relpath(invitation))]
+    assert run('--config',str(invitation),'--record',code=2)==[]
+    assert run('--config',str(folder/'missing.json'),code=2)==[]
+    assert run('--config',code=2)==[]
+    assert run('--record','--config',str(invitation),code=2)==[]
+    print("PASS · setup paths resolve from the caller, including spaces, and cannot include recording flags")
     assert run('--diagnose')==['check-stopped',launch+' --reinstall --diagnose']
     assert run('--diagnose',busy='yes',code=1)==['check-stopped']
     assert run('--report',busy='yes')==['inspect --report']

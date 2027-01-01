@@ -1,13 +1,16 @@
 #!/bin/bash
-# Prepare an optional, offline English Whisper bundle under ignored build/.
+# Prepare the offline English Whisper bundle under ignored build/.
 # Reuse these assets on subsequent builds. Never download on app startup.
 set -euo pipefail
+umask 077
 cd "$(dirname "$0")"
 dst="$PWD/build/audio-engine"
 model=ggml-base.en.bin
 model_sha=a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002
 source_sha=b30a7eb598a85356d85ef31e1116b2dd22edeeb45393262cc2ee40ba64745011
 sample_sha=59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e
+cmake_url=https://files.pythonhosted.org/packages/99/3b/6ed408a99709808df4014bead522e075f0e8d1100e6d886eb5bc30fee04e/cmake-3.31.10-py3-none-macosx_10_10_universal2.whl
+cmake_sha=ad697643a00d9ba85179590a383c4f7401169b55ebf4b8b2938daf28c6bdeb6d
 
 verify() {
     if [[ ! -f "$1" || -L "$1" || "$(/usr/bin/shasum -a 256 < "$1" | /usr/bin/awk '{print $1}')" != "$2" ]]; then
@@ -18,6 +21,10 @@ verify() {
 smoke() {
     verify "$1/$model" "$model_sha"
     verify "$1/jfk.wav" "$sample_sha"
+    if [[ ! -x "$1/whisper-cli" || -L "$1/whisper-cli" || ! -s "$1/Whisper-LICENSE.txt" ]]; then
+        echo 'The local Whisper helper or license is missing. Check build/audio-engine.' >&2
+        exit 1
+    fi
     local words
     words="$("$1/whisper-cli" -m "$1/$model" -l en -nt -np -otxt -of - -f - < "$1/jfk.wav")"
     if ! grep -Eiq 'fellow Americans.*your country' <<< "$words"; then
@@ -30,30 +37,49 @@ if [[ "$#" == 1 && "$1" == --check ]]; then smoke "$dst"; exit 0; fi
 if [[ "$#" != 0 ]]; then echo 'Usage: ./setup-audio [--check]' >&2; exit 2; fi
 if [[ -e "$dst" ]]; then
     smoke "$dst"
-    echo 'Ready to bundle with ./build.sh'
+    echo 'Offline English Whisper is ready.'
     exit 0
-fi
-if ! command -v cmake >/dev/null; then
-    echo 'Install CMake first, for example with brew install cmake.' >&2
-    exit 1
 fi
 mkdir -p build
 work="$(mktemp -d "$PWD/build/.speech.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/assets"
 fetch() {
-    /usr/bin/curl --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 -o "$1" "$2"
+    /usr/bin/curl --disable --fail --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --retry 2 -o "$1" "$2"
     verify "$1" "$3"
 }
+# A universal2 wheel is a ZIP containing a standalone CMake and its modules.
+# Only unpack it after verification. The temporary tool leaves with the build tree.
+usable_cmake() {
+    [[ -x "$1" ]] && "$1" --version 2>/dev/null | /usr/bin/awk '
+        /^cmake version [0-9]+\.[0-9]+/ {
+            split($3, v, ".")
+            ok = v[1] > 3 || (v[1] == 3 && v[2] >= 14)
+        }
+        END { exit !ok }'
+}
+cmake_bin="$(command -v cmake || true)"
+if ! usable_cmake "$cmake_bin"; then
+    echo 'Preparing a temporary, verified CMake 3.31.10 for this build.'
+    fetch "$work/cmake.whl" "$cmake_url" "$cmake_sha"
+    /usr/bin/unzip -q "$work/cmake.whl" 'cmake/data/*' -d "$work"
+    cmake_bin="$work/cmake/data/bin/cmake"
+    chmod u+x "$cmake_bin"
+    if ! usable_cmake "$cmake_bin"; then
+        echo 'The verified CMake could not run on this Mac.' >&2
+        exit 1
+    fi
+fi
 fetch "$work/source.zip" https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.6.zip "$source_sha"
 fetch "$work/assets/$model" https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin "$model_sha"
-unzip -q "$work/source.zip" -d "$work"
+/usr/bin/unzip -q "$work/source.zip" -d "$work"
 src="$work/whisper.cpp-1.9.6"
-cmake -S "$src" -B "$work/cpu" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+verify "$src/samples/jfk.wav" "$sample_sha"
+"$cmake_bin" -S "$src" -B "$work/cpu" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
     -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_EXAMPLES=ON -DGGML_NATIVE=OFF \
     -DGGML_METAL=OFF -DGGML_ACCELERATE=ON -DGGML_OPENMP=OFF -DGGML_CCACHE=OFF \
     -DWHISPER_BUILD_SERVER=OFF -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
-cmake --build "$work/cpu" --parallel 4 --target whisper-cli
+"$cmake_bin" --build "$work/cpu" --parallel 4 --target whisper-cli
 cp "$work/cpu/bin/whisper-cli" "$src/samples/jfk.wav" "$work/assets/"
 # The model and runtime share the same MIT license terms.
 sed '/^Copyright (c).*ggml authors/a\
@@ -61,4 +87,4 @@ Copyright (c) 2022 OpenAI
 ' "$src/LICENSE" > "$work/assets/Whisper-LICENSE.txt"
 smoke "$work/assets"
 mv "$work/assets" "$dst"
-echo 'Ready to bundle with ./build.sh'
+echo 'Offline English Whisper is ready.'

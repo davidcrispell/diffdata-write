@@ -306,6 +306,11 @@ struct WritingRecord: Identifiable {
     // Project transcripts are a view of existing records, including
     // exchanges captured before history collection was enabled. Never
     // infer that two prompts belong together just because of their times.
+    static func clientName(_ source: String) -> String {
+        if source == "Claude" { return "Claude desktop" }
+        if source == Policy.chatName { return "Codex desktop" }
+        return source
+    }
     struct Transcript: Identifiable {
         enum Key: Hashable { case chat(UUID), unlinked }
         let id: Key
@@ -314,10 +319,10 @@ struct WritingRecord: Identifiable {
         var label: String {
             guard case .chat = id, let first = turns.first?.records.first else { return "Other recorded exchanges" }
             let text = first.preview.split(whereSeparator:\.isWhitespace).joined(separator:" ")
-            return String(text.prefix(52)) + (text.count > 52 ? "…" : "")
+            return WritingRecord.clientName(first.source) + " · " + String(text.prefix(44)) + (text.count > 44 ? "…" : "")
         }
     }
-    static func transcripts(_ newestFirst: [WritingRecord]) -> [Transcript] {
+    static func transcripts(_ newestFirst: [WritingRecord], pending: Set<UUID> = []) -> [Transcript] {
         var answers = [UUID:WritingRecord]()
         for row in newestFirst {
             if let parent = row.first.replyTo { answers[parent] = row }
@@ -327,7 +332,7 @@ struct WritingRecord: Identifiable {
         for prompt in newestFirst where prompt.first.canHaveReply {
             let reply = answers[prompt.id]
             let chat = prompt.first.conversationId ?? reply?.first.conversationId
-            guard chat != nil || reply != nil else { continue }
+            guard chat != nil || reply != nil || pending.contains(prompt.id) else { continue }
             let key = chat.map(Transcript.Key.chat) ?? .unlinked
             if index[key] == nil {
                 index[key] = chats.count
@@ -352,7 +357,7 @@ extension WritingRecord: Encodable {
     }
     private enum Key: CodingKey {
         case id, source, method, kind, startedAt, updatedAt, fragments, text, edit
-        case grouping, observations, hasGaps, submissionConfirmed, quality, role, turnId, replyTo, audio, history, conversationId, assistantMessages
+        case grouping, observations, hasGaps, submissionConfirmed, quality, role, turnId, replyTo, audio, history, conversationId, assistantMessages, fullText
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy:Key.self)
@@ -367,11 +372,14 @@ extension WritingRecord: Encodable {
         if kind == .response {
             try c.encode("assistant",forKey:.role)
             try c.encodeIfPresent(first.replyTo,forKey:.replyTo)
+            // group(_:excluding:) has already applied the recovery selection.
+            // Keep text and fragments unchanged for final-answer consumers.
+            try c.encodeIfPresent(first.fullResponse(),forKey:.fullText)
             if let updates = first.allUpdates {
                 let messages = updates.map { ["phase":"progress","text":$0] } + [["phase":"final","text":first.text]]
                 try c.encode(messages,forKey:.assistantMessages)
             }
-        } else if kind == .prompt || (kind == .draft && Policy.isChat(first.source) && first.source != "Slack") {
+        } else if kind == .prompt || (kind == .draft && (first.source == Policy.chatName || first.source == "Claude")) {
             try c.encode("user",forKey:.role)
         }
         try c.encode(startedAt,forKey:.startedAt)

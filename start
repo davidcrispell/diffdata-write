@@ -1,6 +1,18 @@
 #!/bin/bash
 set -euo pipefail
+caller="$PWD"
 cd "$(dirname "$0")"
+if [[ " $* " == *" --config "* ]]; then
+    if [[ "$#" != 2 || "$1" != --config || -z "${2:-}" || "$2" == -* ]]; then
+        echo 'Use ./start --config path/to/setup.json on its own.' >&2
+        exit 2
+    fi
+    if [[ "$2" != /* ]]; then set -- --config "$caller/$2"; fi
+    if [[ ! -f "$2" || -L "$2" || ! -r "$2" ]]; then
+        echo 'Choose a readable setup JSON file.' >&2
+        exit 2
+    fi
+fi
 repair=false
 codex_hooks=false
 for flag in "$@"; do
@@ -15,7 +27,8 @@ done
 case "${1:-}" in
     --help|-h)
         echo 'Usage: ./start [--repair-permissions] [--docs-and-codex] [--prompts-only] [--no-vision] [--no-prompts] [--app com.example.Editor] [--site write.example.org]'
-        echo 'Installs DiffData Write in your Applications folder and opens project setup.'
+        echo 'Use ./start --config path/to/setup.json to review a setup before recording.'
+        echo 'Installs DiffData Write and offline English Whisper in your Applications folder and opens project setup.'
         echo 'A reinstall refreshes missing permissions for selected sources once. You approve access in macOS.'
         echo 'Use --docs-and-codex to stage Google Docs OCR and desktop chats without losing other sources.'
         echo 'Use --repair-permissions to clear only this app’s Accessibility and Screen Recording decisions and request approval again. May be followed by --docs-and-codex.'
@@ -46,12 +59,43 @@ if [[ " $* " == *" --repair-permissions "* ]]; then
 fi
 bundle='DiffData Write.app'
 payload="$PWD/build/DiffDataWrite.zip"
-if [[ ! -f "$payload" ]]; then ./build.sh; fi
+# A git pull can leave a previous release in the ignored build directory.
+# Rebuild on release changes and when a cached package predates bundled audio.
+needs_build() {
+    [[ -f "$payload" ]] || return 0
+    [[ -f Info.plist && -x ./build.sh ]] || return 1
+    local release cached
+    release="$(/usr/bin/plutil -extract CFBundleVersion raw Info.plist)" || return 0
+    cached="$(/usr/bin/unzip -p "$payload" "$bundle/Contents/Info.plist" 2>/dev/null |
+        /usr/bin/plutil -extract CFBundleVersion raw - 2>/dev/null)" || return 0
+    [[ "$release" == "$cached" ]] || return 0
+    # unzip -Z returns success even when only one of several patterns matched.
+    local contents part
+    contents="$(/usr/bin/unzip -Z1 "$payload" 2>/dev/null)" || return 0
+    for part in Helpers/whisper-cli Resources/ggml-base.en.bin Resources/Whisper-LICENSE.txt Resources/jfk.wav; do
+        /usr/bin/grep -Fxq "$bundle/Contents/$part" <<< "$contents" || return 0
+    done
+    return 1
+}
+if needs_build; then
+    echo 'Preparing DiffData Write with offline English Whisper…'
+    ./build.sh
+fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/diffdata-write.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 /usr/bin/unzip -q "$payload" -d "$work"
 source_app="$work/$bundle"
-/usr/bin/codesign --verify --strict -R='identifier "org.diffdata.write"' "$source_app"
+verify_bundle() {
+    local contents="$1/Contents"
+    if [[ ! -x "$contents/Helpers/whisper-cli" || ! -s "$contents/Resources/ggml-base.en.bin" ||
+          ! -s "$contents/Resources/Whisper-LICENSE.txt" || ! -s "$contents/Resources/jfk.wav" ]]; then
+        echo 'Whisper is incomplete. Run ./build.sh to prepare a fresh package.' >&2
+        exit 1
+    fi
+    /usr/bin/codesign --verify --deep --strict -R='identifier "org.diffdata.write"' "$1"
+    /usr/bin/codesign --verify --strict -R='identifier "org.diffdata.write.whisper"' "$contents/Helpers/whisper-cli"
+}
+verify_bundle "$source_app"
 if [[ "${1:-}" == --report || "${1:-}" == --replay ]]; then
     "$source_app/Contents/MacOS/DiffDataWrite" "$1"
     exit
@@ -112,7 +156,18 @@ fi
 if $install_app; then
     stage="$(mktemp -d "$apps/.diffdata-install.XXXXXX")"
     /usr/bin/ditto "$source_app" "$stage/$bundle"
-    /usr/bin/codesign --verify --strict "$stage/$bundle"
+    verify_bundle "$stage/$bundle"
+    contents="$stage/$bundle/Contents"
+    # Run the packaged helper with the packaged model before replacing a
+    # working installation. This uses a public sample, never live audio.
+    if ! words="$("$contents/Helpers/whisper-cli" -m "$contents/Resources/ggml-base.en.bin" \
+            -l en -nt -np -otxt -of - -f - < "$contents/Resources/jfk.wav")" ||
+            ! /usr/bin/grep -Eiq 'fellow Americans.*your country' <<< "$words"; then
+        rm -rf "$stage"
+        echo 'The bundled Whisper check failed. The previous installation is unchanged.' >&2
+        exit 1
+    fi
+    echo 'Whisper passed the local speech test.'
     if [[ -d "$app" ]]; then mv "$app" "$stage/previous.app"; fi
     if ! mv "$stage/$bundle" "$app"; then
         if [[ -d "$stage/previous.app" && ! -e "$app" ]]; then mv "$stage/previous.app" "$app"; fi
@@ -124,6 +179,7 @@ if $install_app; then
     fi
     rmdir "$stage"
 fi
+verify_bundle "$app"
 if $codex_hooks; then
     "$app/Contents/MacOS/DiffDataWrite" --install-codex-hooks
 fi

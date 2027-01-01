@@ -1,23 +1,137 @@
-This is the repo for the (macOS) diffdata collection tool.
+# DiffData Write for macOS
 
-For a fresh install, run this in Terminal.
+Capture selected writing and coding sessions locally. Review the records
+before exporting them.
+
+## Install
+
+On macOS 14 or later with Xcode Command Line Tools, run this in Terminal.
 
 ```sh
 git clone https://github.com/davidcrispell/diffdata-write.git && ./diffdata-write/start
 ```
 
-## Requirements
+If you already have the project, pause and quit Write, then run
+`git pull --ff-only && ./start` inside the repository. A first build needs
+an internet connection. Install Xcode Command Line Tools with
+`xcode-select --install` if macOS requests them.
 
-- macOS 14 or later
-- Xcode Command Line Tools (`xcode-select --install`)
-- Accessibility permission for text field capture
-- Screen Recording permission for Google Docs OCR
+The installer builds Whisper, bundles its English model, and transcribes
+a public speech sample before replacing a working app. It downloads a
+temporary, checksum-verified CMake if needed. No Homebrew, Python package
+installation or microphone access is needed for this check. Later launches
+use the installed app in `~/Applications`. A locally signed update may need
+renewed macOS access.
+
+## Record coding sessions
+
+In **Configure**, choose **Coding agents only** to select Claude Code,
+Codex CLI, Claude desktop and Codex desktop, with replies enabled.
+This shortcut replaces the proposed sources. You can edit them before
+choosing **Start project** or **Save and resume**. To keep other writing
+apps selected, use the individual source checkboxes and choose
+**Include ChatGPT desktop** under **Agent replies**.
+
+Both CLIs work across project folders. Desktop capture needs Accessibility
+and can include unsent drafts. Earlier ChatGPT history is a separate opt-in.
+Open **Agent transcripts** for per-client reply counts, live progress and
+completed turns. Use **All records** to check drafts.
+
+## Use a setup file
+
+Open **Configure… → Import setup…** or drop one JSON file on the setup
+screen. A first install opens this screen directly. To open setup from
+Terminal, run this from the repository folder.
+
+```sh
+./start --config Examples/Research-Write.json
+```
+
+Check the project name and sources. Uncheck anything you want to leave out.
+**Clear setup** removes the limits on available choices and keeps your current
+selection. In an existing project, **Cancel** restores the previous settings.
+Importing affects future collection in the current project. Existing records
+and export selections stay in that project. Export and finish it first if
+you want a separate project.
+
+To prepare a file, select sources, choose **Save setup…**, enter a project
+name and save the JSON. Share it directly with participants. Anyone can
+edit a file, so check its origin and review the choices before starting.
+Files contain source identifiers and may reveal custom hostnames and app
+IDs. They leave out local paths, writing, login settings, permissions,
+earlier ChatGPT history access and export selections.
+
+- [Research-Write.json](Examples/Research-Write.json) offers Docs, Signal, Slack,
+  ChatGPT, Claude, both coding CLIs, replies and manual audio sessions.
+  Write setups keep the project's normal local retention behavior.
+- [Research-Focus.json](Examples/Research-Focus.json) is the original Docs and Signal
+  setup. Focus imports are for evaluation only. New observations start
+  excluded from export. Write removes them seven days after their last
+  local write, checking on launch, hourly while running and before export.
+  This leaves ordinary Write records and exported copies unchanged.
+  Saving a narrower Focus setup preserves its terms.
+
+Write accepts Focus editor sources `docs`, `signal`, `apple_notes`, `writing`
+(TextEdit) and `chat` (Codex chats). Use Focus for linked targets and
+folder-based sources. Write rejects these files in full to preserve their
+scope. Write's own format `diffdata-write-setup/1` also supports `slack`,
+`slack_web`, `pages`, `claude_desktop`, `codex_cli`, `claude_code`, `audio`,
+`app:org.example.Editor` and `site:editor.example.org`. Optional `ocr` is a
+boolean for Docs. Optional `replies` is `off`, `agents` or `withChatGPT`.
+Desktop chat history always needs a separate local choice.
+
+## Set up permissions
+
+1. Select sources. For **Safari and voice transcripts**, choose **Prepare
+   access for** and select Meet, Safari playback or mic only.
+2. Click **Set up permissions…**. Allow the requested access in macOS and
+   return to Write after each step. The guide skips existing grants and
+   combines shared requests. If macOS asks you to reopen Write, the setup
+   draft and remaining steps return. **Stop guide** cancels the sequence.
+3. Confirm permission to collect from the selected sources if you imported
+   a file. Click **Start project** or **Save and resume**. A Docs capture
+   check can finish in the background while other sources start.
+
+| Selected feature | Access requested |
+| --- | --- |
+| CLI prompts only | None |
+| App or browser fields | Accessibility |
+| Docs with OCR | Accessibility and Screen Recording |
+| Safari playback | Screen & System Audio Recording |
+| Google Meet in Safari | Accessibility, Screen & System Audio Recording and Microphone |
+| Mic only | Microphone |
+
+Some macOS versions call Accessibility **Device Control and Data Access**.
+You can defer audio permissions until your first session. Granting access leaves audio
+off. Use **Transcribe audio…** to confirm consent and start each session.
+
+## Signal Desktop
+
+Choose **Signal** under **Configure…** or import a setup that offers it.
+Signal alone requires Accessibility. Write tracks new text in the focused
+Signal message box while the app is in front, including unsent drafts.
+It skips conversation history, incoming messages and search. If Write
+cannot verify the editor, click in the message box and wait for
+**Signal · field active**. A prefilled draft establishes the starting point.
+Write checks for an empty editor as soon as it gets focus. If macOS reports
+typing late, Write can keep the first character or a space when the next
+edit confirms it in the same message box. A first character already present
+before Write can verify an empty editor may still be skipped.
+
+For an isolated check, choose **Test capture → Signal**, then **Start test**.
+Click an empty **Note to Self** composer. Wait for **Empty draft detected**,
+type a sample, correct a word, and check the preview. Stop the test before
+clearing the sample. You can leave it unsent. A test is separate from
+the project.
+
+Review Signal entries under **Review records**. A field clearing ends a
+draft. JSONL keeps the source as `Signal` and leaves submission unconfirmed.
+The recorder does not collect Signal call audio or open a message database.
 
 ## Safari and Google Meet transcription
 
-For offline English Whisper, run `./setup-audio && ./build.sh && ./start`
-from the repository root before your first install. Setup needs CMake.
-Builds without Whisper require on-device Apple Speech.
+The normal installation includes offline English Whisper. To verify
+the local build cache again, run `./setup-audio --check` in the repository.
 
 Enable **Safari and voice transcripts** in Configure. Resume the project
 and choose **Transcribe audio…** for each session. Choose **Safari playback**,
@@ -50,21 +164,29 @@ JSONL keeps the observations in time order. Both rows share a local
 Excluding the prompt excludes its answer. Excluding only the answer leaves
 the prompt without a `turnId`.
 
-For Work Mode turns the live preview keeps public updates in order while
-ChatGPT switches between messages. Repeated samples of a growing message
-update the same preview. Write saves these updates with the verified final
-answer. In JSONL, `text` remains the final answer. When updates are available,
-`assistantMessages` contains the ordered messages with `phase` set to
-`progress` or `final` and `text` for each one. Tool activity and hidden reasoning
-aren't collected. A preview alone does not count as a finished answer.
+Write keeps visible assistant updates in order with the verified final
+answer. Repeated samples of a growing message update the same preview.
+When updates are available, **Copy full reply** copies the included updates
+and answer in order. User drafts stay separate. A live preview alone does
+not count as a finished answer.
+
+The JSONL export offers three views of the same response. Choose the
+one that fits your analysis to avoid counting the answer twice.
+
+| Field | Contents |
+| --- | --- |
+| `fullText` | Included public updates followed by the final answer, separated by blank lines. With no updates this equals `text`. |
+| `text` | The final answer alone. |
+| `assistantMessages` | When updates are available, an ordered list with `phase` set to `progress` or `final` and `text` for each message. |
 
 ### Agent transcripts
 
 Choose **Agent transcripts** in the project window to read the prompts,
 updates and replies already in the project, oldest first. Use the conversation
-menu to switch chats. **Other recorded exchanges** contains paired prompts
-and replies whose conversation Write hasn't verified. These can be from
-different chats. Changing views doesn't change the export selection.
+menu to switch chats. During each recording interval, Write gives each
+identified CLI session a random local conversation ID. The provider’s ID
+stays out of the export. Pausing or restarting begins a new interval.
+**Other recorded exchanges** can include messages from different chats. Changing views doesn't change the export selection.
 
 In **Configure → Agent replies**, choose **Include ChatGPT desktop** and
 enable **Collect earlier messages in recorded ChatGPT chats**. This is a
@@ -112,6 +234,23 @@ object. The object records the capture method, linked prompt, message
 order and original send time when available. On these rows, the usual
 start and update timestamps describe when Write collected the text.
 
+## Progress updates in coding sessions
+
+With **Agent replies** enabled, the coding readers keep public progress
+messages together with the final reply. Claude Code can emit text before
+a tool call. Codex CLI can mark an interim message as commentary.
+Write keeps these updates in order under the same prompt. Raw tool inputs,
+tool results and private reasoning blocks are excluded by the log readers.
+A paused, aborted or incomplete turn has no saved progress without a
+confirmed answer. The JSONL field `assistantMessages` uses the same
+`progress` and `final` phases described above.
+
+On Claude desktop, keep the conversation open as it streams. Write looks
+for stable, visible text in the numbered reply. Short-lived messages can
+disappear between reads. When the app presents multiple steps as one
+finished answer, they may stay together. Reopening a chat cannot recover
+text Claude no longer exposes.
+
 ## Codex CLI replies
 
 Select **Codex CLI** and enable **Agent replies**. Start or resume recording,
@@ -139,6 +278,6 @@ The completed reply is attached to an already recorded matching prompt;
 no screen reading is needed for this path. No output is sent outside the Mac.
 Use `./start --remove-codex-hooks` to unregister only DiffData's handlers.
 
-[Hook documentation](https://learn.chatgpt.com/docs/hooks): local-only Work
-and Codex support command hooks; personal cloud-coordinated ChatGPT chats do
-not. Installing the local hooks cannot enable cloud hooks.
+The [hook documentation](https://learn.chatgpt.com/docs/hooks) describes
+command hooks for local Work and Codex sessions. Personal cloud-coordinated
+ChatGPT chats do not support them. Installing the local hooks cannot enable cloud hooks.

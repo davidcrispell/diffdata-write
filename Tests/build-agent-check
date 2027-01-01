@@ -1,0 +1,97 @@
+#!/bin/bash
+# One developer app. No numbered bundle identifiers, resets or automatic quits.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+stage_only=false
+if [[ $# == 1 && "$1" == --stage ]]; then stage_only=true
+elif [[ $# != 0 ]]; then echo 'Usage: Tests/build-agent-check [--stage]' >&2; exit 2
+fi
+dir="$PWD/build/agent-check"
+mkdir -p "$dir" build/cache
+title='DiffData Write Check'
+id=org.diffdata.write.agentcheck
+app="$dir/$title.app"
+identity="${DIFFDATA_SIGNING_IDENTITY:--}"
+sources=()
+for file in Sources/*.swift; do
+    case "$file" in */App.swift|*/Window.swift) continue ;; esac
+    sources+=("$file")
+done
+inputs() {
+    { printf '%s\n' "$identity" "$(uname -m)"; /usr/bin/shasum -a 256 Info.plist Tests/build-agent-check Tests/LiveAgents.swift "${sources[@]}"; } |
+        /usr/bin/shasum -a 256 | cut -d ' ' -f 1
+}
+# A restricted build shell can get an empty Launch Services result even
+# when the app is open. Check the mapped executable independently.
+check_idle() {
+    [[ -d "$app" ]] || return 0
+    local result
+    if /usr/sbin/lsof -a -d txt -t "$app/Contents/MacOS/DiffDataWrite" >/dev/null; then
+        echo "$title is open. Review your results before quitting, then run again. No changes made." >&2
+        exit 1
+    else
+        result=$?
+        [[ $result == 1 ]] || { echo "Couldn't verify that $title is closed." >&2; exit 1; }
+    fi
+}
+stamp="$(inputs)"
+version=1
+if [[ -e "$app" || -L "$app" ]]; then
+    if [[ -L "$app" || ! -d "$app" ]] || ! codesign --verify --deep --strict -R="identifier \"$id\"" "$app"; then
+        echo "Stopped. The existing copy isn't a verified $title." >&2
+        exit 1
+    fi
+    old="$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")"
+    [[ "$old" =~ ^[1-9][0-9]*$ ]] || exit 1
+    if [[ "$(plutil -extract WriteCheckInputs raw "$app/Contents/Info.plist" 2>/dev/null || true)" == "$stamp" ]]; then
+        echo "Up to date · Build $old · $app"
+        exit 0
+    fi
+    if ! $stage_only; then check_idle; fi
+    version=$((old + 1))
+fi
+stage="$(mktemp -d "$dir/.update.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+out="$stage/$title.app"
+mkdir -p "$out/Contents/MacOS"
+info="$out/Contents/Info.plist"
+cp Info.plist "$info"
+plutil -replace CFBundleIdentifier -string "$id" "$info"
+plutil -replace CFBundleVersion -string "$version" "$info"
+plutil -insert WriteCheckInputs -string "$stamp" "$info"
+for key in CFBundleName CFBundleDisplayName; do
+    plutil -replace "$key" -string "$title" "$info"
+done
+plutil -replace NSAccessibilityUsageDescription -string "Read new Claude and ChatGPT/Codex desktop prompts, drafts and replies while Write Check is running." "$info"
+for key in NSScreenCaptureUsageDescription NSAudioCaptureUsageDescription NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
+    plutil -remove "$key" "$info"
+done
+swiftc -swift-version 5 -D WRITE_AGENT_CHECK -parse-as-library -target "$(uname -m)-apple-macos14.0" \
+    -module-cache-path "$PWD/build/cache" -whole-module-optimization -Onone \
+    "${sources[@]}" Tests/LiveAgents.swift -o "$out/Contents/MacOS/DiffDataWrite"
+codesign --force --sign "$identity" --identifier "$id" --timestamp=none "$out"
+codesign --verify --deep --strict -R="identifier \"$id\"" "$out"
+[[ "$(inputs)" == "$stamp" ]] || { echo "Sources changed during the build. Run again." >&2; exit 1; }
+if $stage_only; then
+    # A ZIP is inert and does not register another app in macOS Settings.
+    (cd "$stage" && /usr/bin/zip -q -X -r WriteCheck.zip "$title.app")
+    /usr/bin/unzip -tq "$stage/WriteCheck.zip"
+    mv "$stage/WriteCheck.zip" "$dir/WriteCheck.zip"
+    echo "Staged build $version. The running app and its review have not changed."
+    exit 0
+fi
+if ! "$out/Contents/MacOS/DiffDataWrite" --check-update; then
+    echo "$title is open. Review your results before quitting, then run again. No changes made." >&2
+    exit 1
+fi
+check_idle
+if [[ -d "$app" ]]; then
+    [[ -n "${old:-}" && "$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" == "$old" ]] || exit 1
+    mv "$app" "$stage/previous.app"
+fi
+if ! mv "$out" "$app"; then
+    if [[ -d "$stage/previous.app" ]]; then mv "$stage/previous.app" "$app"; fi
+    exit 1
+fi
+echo "Built · Build $version · $app"

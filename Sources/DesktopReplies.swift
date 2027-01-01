@@ -186,6 +186,9 @@ struct ChatBaseline {
     // Keep the last ordinal in memory so a redraw cannot look like a new turn.
     var claudeCount: Int? = nil
     var followsWindow: Bool { workColumn || claudeCount != nil }
+    // A replacement editor is weaker evidence than an observed clear.
+    // Retain the original page and require a live echo before confirmation.
+    var isClaudeRedraw: Bool { claudeCount != nil && windowOnly }
     static func route(_ url: URL?) -> String? {
         guard let url else { return nil }
         // In-memory conversation anchor only. Ignore query parameters.
@@ -278,12 +281,21 @@ struct DesktopReplyWatch {
         return true
     }
     func active(at now: Date) -> Bool {
-        (0...(before.workColumn ? 3600.0 : 600.0)).contains(now.timeIntervalSince(started))
+        let limit = before.isClaudeRedraw && witnessed == nil ? 8.0 : (before.workColumn ? 3600.0 : 600.0)
+        return (0...limit).contains(now.timeIntervalSince(started))
     }
     mutating func observe(_ sample: DesktopReplySample, at now: Date) -> Entry? {
         if !before.workColumn { preview = nil }
         guard status != .saved, status != .changed, status != .expired else { return nil }
         guard active(at:now) else { status = .expired; return nil }
+        if before.isClaudeRedraw {
+            guard ![.changed,.unsafePage].contains(sample.status) else {
+                suspend(); status = .changed; return nil
+            }
+            // Pin even a still-loading route. A subsequent conversation with
+            // the same prompt cannot complete this provisional turn.
+            if route == nil && before.route == nil { route = sample.route }
+        }
         if before.followsWindow && sample.status == .changed {
             suspend(); status = .left; return nil
         }
@@ -325,7 +337,13 @@ struct DesktopReplyWatch {
                key.matchesReturningEditor(editor,allowRedraw:true) {
                 key = editor
             }
-            if sample.wholeUserBubble && [.noAnswer,.noFinish,.streaming].contains(sample.status) {
+            // On /new no route existed before the redraw. A previously
+            // completed conversation can mount its toolbar late, so only a
+            // live generation control corroborates this particular transition.
+            let progress = before.isClaudeRedraw && before.route == nil ?
+                sample.status == .streaming && sample.stopControl :
+                [.noAnswer,.noFinish,.streaming].contains(sample.status)
+            if sample.wholeUserBubble && progress {
                 witnessed = anchor
             }
         }
@@ -849,8 +867,18 @@ struct ChatScan {
                 // Only a speaker heading or the submitted bubble's own
                 // actions can begin a live preview. Never cross a tool row.
                 let heading = rest.lastIndex { if case .assistant = $0 { return true }; return false }
-                let action = rest.firstIndex { part in
+                var action = rest.firstIndex { part in
                     switch part { case .messageCopy,.copy,.edit: return true; default: return false }
+                }
+                // An unlabelled update can follow both actions on the
+                // submitted prompt. Consume only that adjacent pair. Never
+                // search past another message, activity or finish control.
+                if heading == nil, let first = action, first+1 < rest.endIndex {
+                    switch (rest[first],rest[first+1]) {
+                    case (.edit,.messageCopy),(.edit,.copy),(.messageCopy,.edit),(.copy,.edit):
+                        action = first+1
+                    default: break
+                    }
                 }
                 if let start = heading ?? action {
                     let body = rest[(start+1)...].prefix { part in

@@ -1,0 +1,10 @@
+{
+  "format": "diffdata-focus-setup/1",
+  "name": "Research notes",
+  "purpose": "Evaluation only",
+  "days": 7,
+  "sources": [
+    "docs",
+    "signal"
+  ]
+}

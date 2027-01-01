@@ -1,7 +1,9 @@
 # Transcribing Safari, Google Meet and the microphone
 
-1. Choose **Configure**, check **Safari and voice transcripts** and start or
-   resume the project. For audio alone, clear the writing sources first.
+1. Choose **Configure** and check **Safari and voice transcripts**. For
+   audio alone, clear the writing sources first. Choose a mode under
+   **Prepare access for**, click **Set up permissions…**, then start or
+   resume the project. The guide does not open an audio input.
 2. Choose **Transcribe audio…** in the project or menu bar. Pick a source,
    check that everyone agrees, then choose **Start transcription**.
 3. Allow the requested macOS permissions for DiffData Write. If macOS asks
@@ -48,20 +50,13 @@ names, numbers and overlapping voices carefully.
 
 ## Build and test offline transcription
 
-From the repository root in a fresh checkout, install CMake (for example, `brew install cmake`), then
-run the following before the first install. Pause and quit an older running
-copy before updating it.
-
-```sh
-./setup-audio
-./build.sh
-./start
-```
-
-Setup verifies and builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp/tree/v1.9.6)
-and downloads the [base.en model](https://huggingface.co/ggerganov/whisper.cpp)
-once. The app includes both and runs offline. Without setup, a build uses
-Apple Speech only where on-device US English is available and authorized.
+Run `./start` in a fresh checkout. No separate audio command is required.
+If CMake is missing, setup extracts a checksum-verified universal Mac build
+of CMake in a temporary directory. It checks the [whisper.cpp source](https://github.com/ggml-org/whisper.cpp/tree/v1.9.6),
+the [base.en model](https://huggingface.co/ggerganov/whisper.cpp) and a public
+speech sample, then builds and tests the local executable. Installation
+also checks the signed helper and bundled model together before replacing
+the previous app. Later builds reuse the local audio cache.
 There is no cloud fallback. The separate audio tracks follow the approach
 used in [Corder](https://github.com/halinskiy/Corder).
 

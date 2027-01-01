@@ -11,6 +11,8 @@ struct Project: Codable, Equatable {
     let created: Date
     let legacy: Bool
     var policy: Policy
+    var setupFile: SetupFile?
+    var audioPreparation: String?
     var mode: ProjectMode = .stopped
     var openAtLogin = false
     var includeEstimates = false
@@ -75,6 +77,28 @@ struct ProjectStore {
         let path = url.resolvingSymlinksInPath().standardizedFileURL.path
         let base = root.resolvingSymlinksInPath().standardizedFileURL.path
         return path != base && !path.hasPrefix(base + "/")
+    }
+    // Check archived projects too, without opening their records. Never
+    // follow links or apply Focus expiry to ordinary Write observations.
+    func expireFocus(now: Date = Date()) throws -> Set<UUID> {
+        let fm = FileManager.default
+        var removed = Set<UUID>()
+        let projects = try fm.contentsOfDirectory(at:folders,includingPropertiesForKeys:nil)
+            .filter { UUID(uuidString:$0.lastPathComponent) != nil }
+        for project in projects + [root] {
+            let folder = project.appendingPathComponent("Entries")
+            guard (try? fm.attributesOfItem(atPath:project.path)[.type] as? FileAttributeType) == .typeDirectory,
+                  (try? fm.attributesOfItem(atPath:folder.path)[.type] as? FileAttributeType) == .typeDirectory else { continue }
+            for file in try fm.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil) {
+                guard let id = Vault.focusID(file) else { continue }
+                let info = try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.contentModificationDateKey])
+                guard info.isRegularFile == true, info.isSymbolicLink == false,
+                      let written = info.contentModificationDate, now.timeIntervalSince(written) >= 7*86400 else { continue }
+                try fm.removeItem(at:file)
+                removed.insert(id)
+            }
+        }
+        return removed
     }
 }
 
@@ -146,6 +170,9 @@ struct PendingSetup: Codable, Equatable {
     // Scope excluded at reinstall. Only a later user selection can check it.
     var screenNotSelectedAtReinstall: Bool? = nil
     var testKind: TestKind? = nil
+    var setupFile: SetupFile? = nil
+    var audioPreparation: String? = nil
+    var remainingPermissions: [SetupAccess.Kind]? = nil
 }
 
 extension ProjectStore {

@@ -588,7 +588,7 @@ private func event(_ message: String, at time: Date = Date().addingTimeInterval(
     check(fresh.configuring && fresh.repairSetup && !fresh.changedIdentity && !fresh.showRecovery &&
           fresh.policy == original.policy && fresh.includeEstimates && !fresh.live,"fresh process restores setup without another reset")
     fresh.simulateAccess(true,screen:true,test:.checking)
-    check(!fresh.mayStart,"new grants still need the capture test")
+    check(fresh.mayStart && !fresh.live,"grants unblock writing while Docs checks in the background")
     fresh.simulateAccess(true,screen:true)
     await fresh.refreshMissingAccess(confirmed:choices)
     check(fresh.mayStart && fresh.simulatedResets.isEmpty && !fresh.live,"working grants are never reset or treated as consent to start")
@@ -662,7 +662,7 @@ private func event(_ message: String, at time: Date = Date().addingTimeInterval(
     check(reopened.configuring && !reopened.live && !reopened.restarting && !reopened.mayStart &&
           reopened.simulatedResets.isEmpty,"a system relaunch cannot repeat the automatic reset")
     reopened.simulateAccess(true,screen:true,test:.checking)
-    check(!reopened.mayStart,"reapproval does not bypass the Docs check")
+    check(reopened.mayStart && !reopened.live,"reapproval lets the participant continue without waiting for OCR")
     reopened.simulateAccess(true,screen:true)
     check(reopened.mayStart && !reopened.live,"valid grants lead to Save and resume")
     reopened.confirmSetup()
@@ -740,13 +740,12 @@ private func event(_ message: String, at time: Date = Date().addingTimeInterval(
     r.appear()
     r.simulateAccess(true,screen:true,test:.checking)
     r.simulateConnections(fallback)
-    r.confirmSetup()
-    check(!r.live && !r.mayStart && r.entries.isEmpty,"direct window test must finish before starting")
+    check(!r.live && r.mayStart && r.entries.isEmpty,"background Docs check leaves other sources available to start")
     try render(r,"checking")
     for failed in [DocsCheck.screenFailed, .visionFailed] {
         r.simulateAccess(true,screen:true,test:failed)
-        r.confirmSetup()
-        check(!r.live && !r.mayStart && r.grantHint != nil,"failed probe blocks Docs start")
+        check(!r.live && r.mayStart && r.partial && r.checkLabel(.docs) == failed.label,
+              "failed probe reports a partial connection without blocking other sources")
         r.retryDocsTest()
         check(r.docsCheck == .idle,"failed test can be retried")
     }
@@ -1200,7 +1199,7 @@ private func documentInterruptions() {
     let before = "Previously visible text. "
     let typo = "Blue kites fly over fourty two trees"
     let fixed = "Blue kites fly over forty two trees."
-    for source in [TestSource.codex,.slack] {
+    for source in [TestSource.codex,.slack,.signal] {
         recorder.selectTestSource(source)
         recorder.simulateAccess(true,screen:false)
         recorder.confirmSetup()
@@ -1731,7 +1730,7 @@ private func documentInterruptions() {
 
 @MainActor private func activityBursts(_ root: URL) throws {
     step("Consecutive activity delays with independent confirmation, expiry and edit boundaries")
-    for source in [TestSource.slack, .codex] {
+    for source in [TestSource.slack, .codex, .signal] {
         let dir = root.appendingPathComponent("bursts-" + source.rawValue)
         let r = Recorder(options:Options(["--diagnose"]),base:dir,simulated:true)
         r.appear()
@@ -2499,6 +2498,19 @@ private func lineEvidenceChecks() {
         r.observe(.field(id,source,s,age<850),now:(r.trace?.start ?? t).addingTimeInterval(Double(ms)/1000),
                   input:ProbeRow(event:.field,ageMS:age))
     }
+    do {
+        let r=Recorder(options:Options(["--show"]),base:root.appendingPathComponent("return-after-cli"),simulated:true)
+        r.appear(); r.simulateAccess(true,screen:false); r.policy = .codingAgents; r.confirmSetup()
+        let editor = key(147,rect,context:Policy.codexID,identifier:"editor")
+        send(r,editor,"",0,0); send(r,editor,lead,200,25)
+        r.changeFocus()
+        let prior = r.entries.first?.id
+        send(r,editor,lead,540000,9000); send(r,editor,next,540150,12)
+        send(r,editor,"",540300,130)
+        check(r.entries.count == 1 && r.entries.first?.text == next && r.entries.first?.id == prior &&
+              r.entries.first?.canHaveReply == true,"same Codex draft survives a nine-minute switch and remains reply-eligible")
+        r.pause()
+    }
     for diagnostic in [true,false] {
         let base=root.appendingPathComponent("return-\(diagnostic)")
         let r=Recorder(options:Options(diagnostic ? ["--diagnose"] : ["--record","--no-prompts"]),base:base,simulated:true)
@@ -3250,7 +3262,58 @@ private final class ChatFixture: ChatHierarchy {
 }
 
 @MainActor private func replySettings(_ root: URL) throws {
+    step("Write Check uses one isolated four-source session")
+    do {
+        var options = Options(["--show","--no-vision"])
+        options.policy = .codingAgents
+        let clients = root.appendingPathComponent("agent-inputs")
+        let project = root.appendingPathComponent("agent-private")
+        let probe = Recorder(options:options,base:clients,simulated:true,projectRoot:project)
+        probe.appear()
+        let p = probe.policy
+        check(!probe.live && p.tools == [.codex,.claude] &&
+              p.apps == [Policy.codexID:Policy.chatName,Policy.claudeID:"Claude"] &&
+              p.readChatGPT && p.collectReplies && p.useEvents,
+              "exactly the two CLI and two desktop sources are staged together")
+        check(!p.readEarlierChatGPT && !p.docs && !p.vision && !p.needsScreen && !p.slackWeb &&
+              p.manualAudio != true && p.domains.isEmpty && !probe.openAtLogin,
+              "agent check excludes unrelated sources, previous chats, audio and login")
+        probe.simulateAccess(true,screen:false)
+        probe.confirmSetup()
+        let lease = "CodexHookInbox/Active.json"
+        let privateLease = project.appendingPathComponent(lease).path
+        check(probe.live && probe.policy == p && FileManager.default.fileExists(atPath:privateLease) &&
+              !FileManager.default.fileExists(atPath:clients.appendingPathComponent(lease).path),
+              "start preserves all four and isolates the inbox from other projects")
+        probe.pause()
+        check(!probe.live && !FileManager.default.fileExists(atPath:privateLease), "pause ends the isolated lease")
+        probe.start()
+        check(probe.live && probe.policy == p, "resume keeps all four enabled without returning to setup")
+        probe.pause()
+    }
     step("One reply scope, preserving old choices across cancel, save and relaunch")
+    do {
+        let main = Recorder(options:Options(["--show"]),base:root.appendingPathComponent("agent-main"),simulated:true)
+        main.appear()
+        main.simulateAccess(true,screen:false)
+        main.chooseCodingAgents()
+        check(main.policy == .codingAgents && !main.live && main.policy.readChatGPT && !main.policy.readEarlierChatGPT,
+              "the regular app stages the same four sources without starting collection or reading history")
+        check(main.accessChecklist == [.accessibility],"the agent preset only requests Accessibility")
+        try render(main,"agents-only")
+        main.confirmSetup()
+        check(main.live && main.hasAgentReview && main.entries.isEmpty &&
+              main.replySummary.contains("Codex desktop 0") && main.replySummary.contains("Claude Code 0"),
+              "the main transcript screen is available before a reply finishes")
+        main.receiveClaude(ClaudeFrame(status:"Streaming",route:"test",preview:"Checking the chart."))
+        main.reviewing = true
+        main.reviewingTranscripts = true
+        try render(main,"agents-live")
+        check(main.claudePreview == "Checking the chart." && main.exportRecords.isEmpty,
+              "a preview is available without creating a record")
+        main.pause()
+        check(main.claudePreview == nil && !main.canChooseCodingAgents,"pause clears the preview and the shortcut only works in setup")
+    }
     var p = Policy()
     check(p.replyScope == .off && p.replyScopes == [.off,.agents,.withChatGPT],"new projects start with replies off")
     p.agentReplies = true
@@ -3670,6 +3733,84 @@ private final class ChatFixture: ChatHierarchy {
     }
 }
 
+private func cliProgressChecks() throws {
+    step("Public CLI narration stays with its final answer")
+    let now = Date(), session = UUID()
+    let stamp = Date.ISO8601FormatStyle(includingFractionalSeconds:true).format(now)
+    var policy = Policy()
+    policy.agentReplies = true
+    var turn = AgentTurn()
+    func read(_ object:[String:Any], _ source:CodexChannel? = nil) throws -> Entry? {
+        var event = object
+        event["timestamp"] = stamp
+        return turn.consume(try row(event),tool:source == nil ? .claude : .codex,channel:source,
+                            policy:policy,since:now.addingTimeInterval(-1),now:now)?.entry
+    }
+    func part(_ id:String, _ type:String, _ value:String, _ stop:String? = "tool_use") throws -> Entry? {
+        var message:[String:Any] = ["role":"assistant","id":id,"content":[["type":type,"text":value]]]
+        message["stop_reason"] = stop
+        return try read(["type":"assistant","sessionId":session.uuidString,"message":message])
+    }
+    let q = try read(["type":"user","entrypoint":"cli","origin":["kind":"human"],"sessionId":session.uuidString,
+                      "message":["role":"user","content":"What changed?"]])
+    _ = try part("one","thinking","hidden")
+    _ = try part("one","text","Checking the folder.")
+    _ = try part("one","text","Checking the folder.")
+    _ = try part("one","tool_use","private arguments")
+    _ = try read(["type":"user","message":["role":"user","content":[["type":"tool_result","text":"private output"]]]])
+    _ = try part("two","text","token=private")
+    _ = try part("three","text","Found",nil)
+    _ = try part("three","text","Found both files.",nil)
+    let a = try part("four","text","Ready.\n\n🪁","end_turn")
+    check(q != nil && a?.replyTo == q?.id && a?.text == "Ready.\n\n🪁" &&
+          a?.progressMessages == ["Checking the folder.","Found both files."],"Claude split tool rows and message IDs")
+    check(a?.fullResponse() == "Checking the folder.\n\nFound both files.\n\nReady.\n\n🪁" && q?.fullResponse() == nil,
+          "the combined Claude Code reply excludes drafts, tools, sensitive blocks and repeated stream prefixes")
+    for channel in [CodexChannel.terminal,.desktop] {
+        turn = AgentTurn()
+        func event(_ payload:[String:Any], _ kind:String = "event_msg") throws -> Entry? {
+            try read(["type":kind,"payload":payload],channel)
+        }
+        _ = try event(["type":"user_message","message":"What changed?"])
+        _ = try event(["type":"agent_message","message":"unfinished"])
+        _ = try event(["type":"agent_message","message":"Checking.","phase":"commentary"])
+        _ = try event(["type":"message","role":"assistant","phase":"commentary",
+                       "content":[["type":"output_text","text":"Checking."]]],"response_item")
+        _ = try event(["type":"agent_message","message":"arguments","phase":"commentary","recipient":"tool"])
+        _ = try event(["type":"message","role":"assistant","phase":"commentary",
+                       "content":[["type":"output_text","text":"Verified."]]],"response_item")
+        let reply = try event(["type":"task_complete","last_agent_message":"Done."])
+        check(reply?.text == "Done." && reply?.progressMessages == ["Checking.","Verified."],"legacy visible commentary only")
+        for marker in [["hidden":true] as [String:Any],["recipient":"tool"],["phase":"commentary"]] {
+            _ = try event(["type":"user_message","message":"New question"])
+            var end = marker
+            end["type"] = "task_complete"
+            end["last_agent_message"] = "Private or unfinished"
+            let denied = try event(end)
+            let duplicate = try event(["type":"task_complete","last_agent_message":"Stale"])
+            check(denied == nil && duplicate == nil,"a non-public completion cannot become the verified reply")
+        }
+        var typed = CodexItemTurn()
+        typed.start(["turn_id":"t"],channel:channel,eligible:true)
+        func item(_ type:String, _ phase:String, _ body:String) {
+            let part:[String:Any] = ["type":type,"id":UUID().uuidString,"phase":phase,
+                                     "content":[["type":type == "UserMessage" ? "text":"Text","text":body]]]
+            _ = typed.item(["thread_id":session.uuidString,"turn_id":"t","item":part],channel:channel,thread:session,date:now)
+        }
+        item("UserMessage","","First")
+        item("AgentMessage","commentary","Obsolete.")
+        item("UserMessage","","Second")
+        item("AgentMessage","commentary","Checking.")
+        item("Reasoning","commentary","hidden")
+        item("AgentMessage","partial_answer","partial")
+        item("AgentMessage","commentary","Checking.")
+        item("AgentMessage","final_answer","Done.")
+        let done = typed.complete(["turn_id":"t","last_agent_message":"Done."],date:now)
+        check(done?.entry.text == "Done." && done?.entry.progressMessages == ["Checking."],"typed progress resets on steering")
+    }
+}
+
+
 @MainActor private func agentReplies(_ root: URL) throws {
     step("Opt-in agent replies, source boundaries, pause, deduplication and JSONL links")
     let base = root.appendingPathComponent("replies")
@@ -3882,7 +4023,7 @@ private final class ChatFixture: ChatHierarchy {
     check(ids.count == 2,"intentional equal prompts are preserved")
     try append(event(question,at:now),to:one)
     try append(event(question,at:now),to:two)
-    try append(codexRow(["type":"agent_message","phase":"commentary","message":"private progress"]),to:two)
+    try append(codexRow(["type":"agent_message","phase":"commentary","message":"Checking the two kites."]),to:two)
     try append(codexRow(["type":"reasoning","text":"private reasoning"],"response_item"),to:two)
     try append(codexRow(["type":"function_call_output","output":"private output"],"response_item"),to:two)
     let split = try answer("Two kites.")
@@ -3898,6 +4039,12 @@ private final class ChatFixture: ChatHierarchy {
     check(ids.count == 2 && r.entries.first(where:{$0.text == "One kite."})?.replyTo == ids[0] &&
           r.entries.first(where:{$0.text == "Two kites."})?.replyTo == ids[1],"each reply points to its own terminal's prompt")
     check(r.entries.filter { $0.method.isReply }.count == 2,"duplicate delivery formats do not duplicate replies")
+    check(r.entries.first { $0.text == "Two kites." }?.progressMessages == ["Checking the two kites."] &&
+          r.entries.first { $0.text == "One kite." }?.progressMessages == nil,
+          "only the correct terminal keeps public progress")
+    let separate = r.transcripts.filter { $0.turns.contains { ids.contains($0.id) } }
+    check(separate.count == 2 && separate.allSatisfy { $0.replyCount == 1 },
+          "two CLI sessions with identical prompts stay in separate conversations")
     let desktop = "Summarize this."
     let codexKey = FieldID(pid:99,field:key.field,context:Policy.codexID,composer:bubble)
     for value in ["",desktop,""] { r.observe(.field(codexKey,Policy.chatName,snap(value),true)) }
@@ -3998,6 +4145,371 @@ private final class ChatFixture: ChatHierarchy {
     check(!another.policy.collectReplies,"new projects ask again")
 }
 
+@MainActor private func portableSetups(_ root: URL) throws {
+    step("Focus and Write setup files, scopes, local choices, cancellation and seven-day expiry")
+    let fm = FileManager.default
+    let focusURL = URL(fileURLWithPath:"Examples/Research-Focus.json")
+    let writeURL = URL(fileURLWithPath:"Examples/Research-Write.json")
+    let focus = try SetupFile.read(focusURL)
+    let write = try SetupFile.read(writeURL)
+    check(focus.focus && focus.name == "Research notes" &&
+          focus.offered.apps == [Policy.signalID:"Signal"] && focus.offered.docs && focus.offered.tools.isEmpty &&
+          focus.offered.manualAudio == nil && !focus.offered.collectReplies && !focus.offered.slackWeb,
+          "original two-source Focus file never inherits Write defaults")
+    check(!write.focus && write.offered.readChatGPT && write.offered.manualAudio == true &&
+          write.offered.tools == Set(Tool.allCases) && !write.offered.readEarlierChatGPT,"Write example opens with only offered features")
+    try check(SetupFile.parse(SetupFile.data(name:focus.name,policy:focus.offered,focus:true)) == focus,"re-sharing Focus preserves terms")
+    for source in [focus,write] {
+        var broad = source.offered
+        broad.domains = ["extra.example.com"]
+        check(!source.allows(broad),"cannot expand a setup's source list")
+    }
+    let base = root.appendingPathComponent("file-import")
+    let store = try ProjectStore(root:base)
+    var existing = Project(policy:Policy())
+    existing.mode = .paused
+    existing.openAtLogin = true
+    existing.includeEstimates = false
+    try store.write(existing)
+    let vault = try store.vault(for:existing)
+    let timestamp = Date(timeIntervalSince1970:1700000000)
+    let regular = Entry(id:UUID(),source:"Notes",method:.field,startedAt:timestamp,updatedAt:timestamp,fragments:["previously saved writing"])
+    try vault.put(regular)
+    let r = Recorder(options:Options(["--show","--reinstall","--config",focusURL.path]),base:base,simulated:true)
+    r.appear()
+    check(r.setupFile == focus && r.configuring && !r.live && !r.refreshingAccess && r.policy == focus.offered &&
+          r.simulatedResets.isEmpty && r.simulatedPrompts.isEmpty && r.audio == nil,"CLI file stages choices before permissions, repair or capture")
+    try check(store.load() == existing && r.openAtLogin && !r.includeEstimates && !r.login.activeInTests,
+              "import cannot change login, export preferences or existing project")
+    try render(r,"focus-import")
+    r.chooseCodingAgents()
+    check(!r.canChooseCodingAgents && r.policy == focus.offered && !r.policy.collectReplies,
+          "a restricted setup cannot be broadened by the coding preset")
+    r.simulateAccess(true,screen:true,test:.checking)
+    r.confirmSetup()
+    check(!r.live && !r.mayStart,"access is not participant agreement")
+    r.policy.docs = false
+    r.sourceSelectionChanged()
+    let draft = store.pending(for:existing)
+    check(draft?.policy.docs == false && draft?.setupFile == focus,"uncheck a source and retain its availability")
+    let bad = root.appendingPathComponent("bad.json")
+    let good = try String(contentsOf:focusURL,encoding:.utf8)
+    for change in [
+        good.replacingOccurrences(of:"\"signal\"",with:"\"meetings\""),
+        good.replacingOccurrences(of:"\"signal\"",with:"\"docs\""),
+        good.replacingOccurrences(of:"\"signal\"",with:"\"slack\""),
+        good.replacingOccurrences(of:"\"days\": 7",with:"\"days\": 30"),
+        good.replacingOccurrences(of:"\"days\": 7",with:"\"days\": 7, \"targets\": {\"docs\":[\"id\"]}"),
+        good.replacingOccurrences(of:"\"days\": 7",with:"\"days\": 7, \"openAtLogin\": true"),
+        good.replacingOccurrences(of:"Evaluation only",with:"Commercial"),
+        good.replacingOccurrences(of:"\"days\": 7",with:"\"days\": 7, \"autoRecord\": true"),
+        good.replacingOccurrences(of:"\"signal\"",with:"\"audio\""),String(repeating:" ",count:65536),"{bad"
+    ] {
+        try Data(change.utf8).write(to:bad)
+        check(!r.importSetup(bad) && r.setupFile == focus && r.policy == draft?.policy && store.pending(for:existing) == draft,
+              "invalid, wider, linked or unsupported Focus import leaves draft intact")
+    }
+    let link = root.appendingPathComponent("link.json")
+    try fm.createSymbolicLink(at:link,withDestinationURL:focusURL)
+    check(!r.importSetup(link),"setup symlinks refused")
+    r.cancelSetup()
+    try check(r.setupFile == nil && r.policy == existing.policy && r.entries == [regular] &&
+              store.pending(for:existing) == nil && store.load() == existing,"cancel restores exact project and saved data")
+    r.configure()
+    check(r.importSetup(writeURL),"Write setup can be loaded while configuring")
+    r.policy.earlierChatGPT = true
+    r.policy.vision = false
+    r.policy.domains = ["editor.example.org"]
+    r.policy.apps["org.example.Custom"] = "Private label"
+    check(!r.mayStart,"unlisted apps are not eligible")
+    r.clearSetup()
+    let out = root.appendingPathComponent("shared.json")
+    try r.writeSetup(name:"Research",to:out)
+    let sharing = try String(contentsOf:out,encoding:.utf8)
+    for text in ["earlierChatGPT","openAtLogin","includeEstimates","Private label",existing.id.uuidString,regular.text,"sessionEvents","excluded","audioPreparation","permission"] {
+        check(!sharing.contains(text),"no private project data or machine-specific settings in shared file")
+    }
+    let copy = try SetupFile.read(out)
+    check(copy.name == "Research" && !copy.offered.vision && copy.offered.apps["org.example.Custom"] == "org.example.Custom" &&
+          copy.offered.domains == r.policy.domains && copy.offered.readChatGPT && !copy.offered.readEarlierChatGPT,
+          "round-trip custom identifiers, domains, disabled OCR and reply scope")
+    do { try r.writeSetup(name:"Invalid",to:base.appendingPathComponent("Current.json")); check(false,"no setup exports inside project") }
+    catch { try check(store.load() == existing,"manifest untouched") }
+    for badName in ["site:*.example.org","site:accounts.example.org","site:app.slack.com","app:com.apple.Terminal",
+                    "app:com.apple.Safari","app:../../x","something_unknown"] {
+        let data = Data(sharing.replacingOccurrences(of:"site:editor.example.org",with:badName).utf8)
+        check((try? SetupFile.parse(data)) == nil,"unsupported custom sources cannot enter through a file")
+    }
+    check(Options(["--config",out.path,"--record"]).error != nil &&
+          Options(["--config",out.path,"--prompts-only"]).error != nil && Options(["--config"]).error != nil,
+          "config cannot be combined with an automatic start flag")
+    // Start with the state left by a login session that exited unexpectedly.
+    // Quit & Reopen must not re-enable the old, broader set of sources.
+    let interruptedBase = root.appendingPathComponent("interrupted-login-import")
+    let interruptedStore = try ProjectStore(root:interruptedBase)
+    var interrupted = existing
+    interrupted.mode = .live
+    try interruptedStore.write(interrupted)
+    let staged = Recorder(options:Options(["--config",focusURL.path]),base:interruptedBase,simulated:true)
+    staged.appear()
+    staged.guidePermissions()
+    try check(interruptedStore.load() == existing && staged.simulatedPrompts == [.accessibility],
+              "save the interrupted session as paused before a permission restart")
+    let restored = Recorder(options:Options(),base:interruptedBase,simulated:true)
+    restored.appear()
+    check(restored.configuring && !restored.live && restored.setupFile == focus && !restored.approvedSetup &&
+          restored.policy == focus.offered && restored.permissionQueue == [.accessibility,.screen],
+          "Quit & Reopen restores the imported scope and guide without recording the previous project's sources")
+    r.cancelSetup()
+    r.configure()
+    check(r.importSetup(focusURL),"Focus import works again after cancellation")
+    r.policy.apps.removeAll()
+    r.sourceSelectionChanged()
+    let resumed = Recorder(options:Options(),base:base,simulated:true)
+    resumed.appear()
+    check(resumed.configuring && resumed.setupFile == focus && resumed.policy.docs && resumed.policy.apps.isEmpty &&
+          !resumed.live && !resumed.approvedSetup,"unconfirmed import survives a relaunch without consent")
+    resumed.simulateAccess(true,screen:true,test:.checking)
+    resumed.approvedSetup = true
+    resumed.confirmSetup()
+    check(resumed.live && resumed.project?.id == existing.id && resumed.project?.setupFile == focus,
+          "approved choices take effect and preserve the project")
+    check(!resumed.importSetup(writeURL) && resumed.setupFile == focus,"live setup import refused")
+    let time = Date()
+    resumed.observe(.document(target))
+    resumed.accept(pages(["Earlier text"]),at:time,activity:5,scroll:99)
+    resumed.accept(pages(["Earlier text sample edit"]),at:time.addingTimeInterval(0.7),activity:0.09,scroll:99)
+    resumed.pause()
+    check(resumed.entries.count == 2 && resumed.included == [regular],"new Focus excerpts start excluded without changing old selections")
+    let reopened = Recorder(options:Options(),base:base,simulated:true)
+    check(reopened.entries.count == 2 && reopened.setupFile == focus && !reopened.live,"Focus choices and exclusions persist")
+    check(reopened.expireFocus(now:time.addingTimeInterval(6*86400)) && reopened.entries.count == 2,"no early deletion")
+    try check(reopened.expireFocus(now:time.addingTimeInterval(8*86400)) && reopened.entries == [regular] &&
+              vault.all() == [regular] && reopened.excluded.isEmpty,"expiry removes only Focus rows in memory and on disk")
+}
+
+@MainActor private func guidedAccess(_ root: URL) throws {
+    step("One permission guide for writing, Meet, playback and mic, with no real TCC changes")
+    let base = root.appendingPathComponent("guide")
+    let url = URL(fileURLWithPath:"Examples/Research-Write.json")
+    let r = Recorder(options:Options(["--config",url.path]),base:base,simulated:true)
+    r.appear()
+    check(r.pendingAccess == [.accessibility,.screen,.microphone] && r.missingAccess == [.accessibility,.screen],
+          "Docs and Meet share both permissions, Whisper skips Speech")
+    r.simulateAudioAccess(SetupAccess(whisper:false))
+    check(r.pendingAccess == [.accessibility,.screen,.microphone,.speech],"speech permission for Apple Speech builds")
+    r.guidePermissions()
+    r.advancePermissions()
+    check(r.simulatedPrompts == [.accessibility] && !r.live && r.audio == nil,"no repeated request while waiting for Accessibility")
+    r.simulateAccess(true,screen:false)
+    r.advancePermissions()
+    check(r.simulatedPrompts == [.accessibility,.screen],"one screen prompt after AX")
+    try render(r,"write-guide")
+    let next = Recorder(options:Options(),base:base,simulated:true)
+    next.simulateAudioAccess(SetupAccess(whisper:false))
+    next.simulateAccess(true,screen:true)
+    next.appear()
+    next.advancePermissions()
+    check(next.simulatedPrompts == [.microphone] && !next.live && !next.approvedSetup && next.audio == nil,
+          "Quit and Reopen continues with the remaining grant, without starting")
+    next.simulateAudioAccess(SetupAccess(microphone:.denied,whisper:false))
+    next.advancePermissions()
+    check(next.simulatedPrompts == [.microphone,.speech],"denial never restarts a prompt")
+    next.simulateAudioAccess(SetupAccess(microphone:.denied,speech:.available,whisper:false))
+    next.advancePermissions()
+    next.approvedSetup = true
+    check(next.permissionQueue.isEmpty && next.mayStart && next.pendingAccess == [.microphone],"unavailable mic does not block writing")
+    next.confirmSetup()
+    next.guidePermissions()
+    check(next.live && next.audio == nil && next.simulatedPrompts.count == 2,"guide never records or requests outside setup")
+    next.pause()
+    let solo = Recorder(options:Options(),base:root.appendingPathComponent("audio-only-guide"),simulated:true)
+    solo.appear()
+    var only = Options(["--prompts-only"]).policy
+    only.tools = []
+    only.manualAudio = true
+    solo.policy = only
+    solo.prepareAudio(.voice)
+    check(solo.accessChecklist == [.microphone] && solo.missingAccess.isEmpty,"mic alone never requests screen or AX")
+    try render(solo,"voice-guide")
+    solo.prepareAudio(.safari)
+    check(solo.accessChecklist == [.screen],"Safari playback never requests mic")
+    solo.prepareAudio(.meet)
+    solo.guidePermissions()
+    solo.stopPermissionGuide()
+    solo.advancePermissions()
+    check(solo.simulatedPrompts == [.accessibility] && solo.permissionQueue.isEmpty && solo.audio == nil,"guide can be stopped")
+    solo.policy = Options(["--prompts-only"]).policy
+    solo.sourceSelectionChanged()
+    solo.guidePermissions()
+    check(solo.accessChecklist.isEmpty && solo.simulatedPrompts.count == 1,"CLI skips all prompts")
+}
+
+@MainActor private func signalRecording(_ root: URL) throws {
+    step("Signal composer identification, two conversations, corrections, review and JSONL")
+    let window = CGRect(x:-1000,y:90,width:1000,height:710)
+    let box = CGRect(x:-940,y:672,width:874,height:96)
+    typealias Node = SignalComposer.Node
+    let input = Node(role:"AXTextArea",classes:["ql-editor"])
+    let area = Node(role:"AXWebArea")
+    let path = [input,Node(role:"AXGroup"),Node(role:"AXGroup",classes:["module-composition-input"]),
+                Node(role:"AXGroup",subrole:"AXCustomSection"),area]
+    check(SignalComposer.accepts(path,field:box,web:window) &&
+          SignalComposer.accepts([input,area],field:box,web:window),"Signal composer and flattened Quill markup")
+    check(!SignalComposer.accepts([Node(role:"AXTextArea"),area],field:box,web:window) &&
+          !SignalComposer.accepts(path,field:box.offsetBy(dx:0,dy:-400),web:window) &&
+          !SignalComposer.accepts(Array(path.dropLast()),field:box,web:window),"reject generic, top-of-window and unverified editors")
+    for unsafe in [Node(role:"AXGroup",subrole:"AXSearchField"),Node(role:"AXDialog"),
+                   Node(role:"AXGroup",classes:["module-composition-input__input--view-once-active"]),
+                   Node(role:"AXGroup",classes:["ConversationView__timeline"]),
+                   Node(role:"AXGroup",classes:["EditProfile"]),Node(role:"AXSecureTextField")] {
+        var copy = path
+        copy.insert(unsafe,at:1)
+        check(!SignalComposer.accepts(copy,field:box,web:window),"skip non-message, history and view-once controls")
+    }
+    check(SignalComposer.normalized("Type a message",count:0) == "" &&
+          SignalComposer.normalized("",count:4) == nil &&
+          SignalComposer.normalized("Hi!",count:4) == "Hi!" &&
+          SignalComposer.normalized("short",count:10) == nil,"placeholder and inconsistent frames")
+    let policy = TestSource.signal.policy
+    check(policy.apps == [Policy.signalID:"Signal"] && policy.needsAccess && !policy.needsScreen &&
+          !policy.hasAgents && policy.tools.isEmpty && !policy.docs && !policy.slackWeb &&
+          Policy().apps[Policy.signalID] == nil,"Signal is separately selectable and uses only Accessibility")
+    let data = try SetupFile.data(name:"Signal sample",policy:policy)
+    let file = root.appendingPathComponent("signal-only.json")
+    try data.write(to:file)
+    let base = root.appendingPathComponent("signal-writing")
+    let r = Recorder(options:Options(["--config",file.path]),base:base,simulated:true)
+    r.appear()
+    check(r.accessChecklist == [.accessibility] && !r.mayStart,"Signal setup requires only effective AX and confirmation")
+    r.simulateAccess(true,screen:false)
+    r.approvedSetup = true
+    r.confirmSetup()
+    check(r.live && !r.canTranscribe && r.policy.apps == policy.apps,"Signal-only session has no audio or agent readers")
+    let location = ComposerLocation(window:AXUIElementCreateApplication(730),role:"AXTextArea",identifier:"input",bounds:box)
+    let a = FieldID(pid:730,field:AXUIElementCreateApplication(731),context:Policy.signalID,
+                    composer:location,signalContainer:AXUIElementCreateApplication(732))
+    var b = a
+    b.signalContainer = AXUIElementCreateApplication(733)
+    let c = FieldID(pid:a.pid,field:AXUIElementCreateApplication(734),context:a.context,
+                    composer:location,signalContainer:a.signalContainer)
+    check(a != b && !a.sameComposer(as:b) && !a.matchesReturningEditor(b,allowRedraw:true) && !a.sameComposer(as:c),
+          "reusing a position or a field in a different conversation cannot join drafts")
+    var clock = Date()
+    func update(_ key: FieldID, _ text: String, active: Bool = true) {
+        clock.addTimeInterval(0.12)
+        r.observe(.field(key,"Signal",snap(text),active),now:clock)
+    }
+    update(a,"\n",active:false)
+    update(a,"Blue kitse\n")
+    update(a,"Blue kites\n")
+    update(a,"Blue kites 🚀\nLine two\n")
+    update(a,"\n")
+    update(a,"Another message\n")
+    update(b,"Another message from before\n",active:false)
+    update(b,"Another message from before + new words\n")
+    r.pause()
+    update(b,"Must not appear")
+    check(Set(r.entries.map(\.text)) == Set(["Blue kites 🚀\nLine two","Another message"," + new words"]) &&
+          r.entries.count == 3,"Unicode, corrections, multiline draft, clear, second draft, switch, prefill and pause")
+    check(r.reviewRecords.allSatisfy { $0.source == "Signal" && $0.turnId == nil && $0.kind != .prompt } &&
+          r.reviewRecords.filter { $0.kind == .draft }.count == 2,"drafts are not labeled as confirmed sends or assistant interactions")
+    let out = root.appendingPathComponent("signal-output.jsonl")
+    check(r.finishExport(to:out),"Signal observations export normally")
+    let text = try String(contentsOf:out,encoding:.utf8)
+    check(!text.contains("from before") && !text.contains("Must not") && !text.contains("\"role\"") &&
+          !text.contains("conversationId") && !text.contains(Policy.signalID) &&
+          text.split(separator:"\n").count == 3,"no other text, app metadata or invented roles in JSONL")
+}
+
+@MainActor private func signalDelayedActivity(_ root: URL) throws {
+    step("Signal typing across a delayed first key and a delayed space")
+    let base = root.appendingPathComponent("signal-delayed")
+    let options = Options(["--record","--no-vision","--app",Policy.signalID])
+    var r = Recorder(options:options,base:base,simulated:true)
+    r.appear()
+    let key = FieldID(pid:730,field:AXUIElementCreateApplication(731),context:Policy.signalID,
+                      composer:ComposerLocation(window:AXUIElementCreateApplication(732),role:"AXTextArea",
+                                                identifier:nil,bounds:nil),signalContainer:AXUIElementCreateApplication(733))
+    let origin = Date()
+    func read(_ value: String, _ ms: Int, _ age: Int, editor: FieldID? = nil, beganEmpty: Bool = false) {
+        var sample = snap(value)
+        sample.activityAge = Double(age)/1000
+        sample.signalStartedEmpty = beganEmpty
+        r.observe(.field(editor ?? key,"Signal",sample,age < 850),now:origin.addingTimeInterval(Double(ms)/1000))
+    }
+    // Simulate a clock update between edits, while AX still exposes the
+    // previous value. Neither the first letter nor the space is prefill.
+    let prefix = "a" + String(String(repeating:" sample sentence",count:5).prefix(77))
+    let suffix = "blue kites land in a green field today"
+    let phrase = prefix + " " + suffix
+    read("",0,4500)
+    read("a",100,4600)
+    read("a",245,15)
+    for n in 2...prefix.count { read(String(prefix.prefix(n)),300+(n-2)*140,25) }
+    let boundary = 300+(prefix.count-2)*140
+    read(prefix+" ",boundary+95,930)
+    read(prefix+" ",boundary+240,15)
+    for n in 1...suffix.count { read(prefix+" "+String(suffix.prefix(n)),boundary+330+(n-1)*125,30) }
+    read("",boundary+5500,40)
+    check(r.entries.count == 1 && r.entries.first?.text == phrase && r.entries.first?.edit?.basis == .draft &&
+          r.entries.first?.edit?.interruption == nil,"Signal keeps the leading character and internal space in one draft")
+    let out = root.appendingPathComponent("signal-delayed.jsonl")
+    check(r.finishExport(to:out),"delayed Signal draft exports")
+    let lines = try String(contentsOf:out,encoding:.utf8).split(separator:"\n")
+    check(lines.count == 1 && lines.first?.contains(phrase) == true,"one uninterrupted Signal draft in JSONL")
+
+    r = Recorder(options:options,base:root.appendingPathComponent("signal-edges"),simulated:true)
+    r.appear()
+    let blank = ["ql-editor","ql-blank"]
+    check(SignalComposer.blankEditor(blank,count:0) && !SignalComposer.blankEditor(blank,count:nil)
+          && !SignalComposer.blankEditor(blank,count:1) && !SignalComposer.blankEditor(["ql-editor"],count:0)
+          && !SignalComposer.blankEditor(["ql-blank"],count:0),"both Quill markers and a zero count required")
+    read("a",0,50,beganEmpty:true)
+    read("alpha",100,40)
+    read("",200,30)
+    check(r.entries.map(\.text) == ["alpha"],"first key during the verified blank editor read is captured")
+    r.changeFocus()
+    read("a",500,40)
+    read("alpha",620,40)
+    read("",710,10)
+    check(r.entries.first?.text == "lpha" && r.entries.first?.edit?.basis == .insertion,
+          "a single prefilled letter remains outside a new insertion even with recent activity")
+    r.changeFocus()
+    read("b",900,4500,beganEmpty:true)
+    read("b",1045,20)
+    read("blue",1150,95)
+    read("",1250,50)
+    check(r.entries.first?.text == "blue","a first key during verification can also await the activity clock")
+    let n = r.entries.count
+    func pending(_ ms: Int) {
+        read("",ms,2000)
+        read("z",ms+90,2090)
+        read("z",ms+240,20)
+    }
+    pending(1500)
+    read("z",1800,50)
+    read("",1850,40)
+    pending(2100)
+    r.pause()
+    r.start()
+    pending(2600)
+    var other = key
+    other.signalContainer = AXUIElementCreateApplication(735)
+    read("zoom",2900,50,editor:other)
+    r.changeFocus()
+    check(r.entries.count == n,"repeats, clearing, pausing and a different conversation cannot validate a pending key")
+    pending(3200)
+    for ms in [3600,3800,4000] { read("z",ms,40) }
+    read("zoom",4080,25)
+    read("",4150,15)
+    check(r.entries.count == n + 1 && r.entries.first?.text == "oom","expired character cannot be reclaimed")
+    pending(4300)
+    read("t",4600,20)
+    r.stop()
+    check(!r.entries.contains { $0.text.contains("z") },"a different letter cannot validate the tentative one")
+}
+
 @main struct Checks {
     @MainActor static func main() async throws {
         umask(0o077)
@@ -4017,11 +4529,16 @@ private final class ChatFixture: ChatHierarchy {
         try Vault.makePrivate(root)
         defer { try? FileManager.default.removeItem(at:root) }
         fields(); policies()
+        try portableSetups(root)
+        try guidedAccess(root)
+        try signalRecording(root)
+        try signalDelayedActivity(root)
         try await speechChecks(root)
         try await localWhisperCheck(root)
         nativeSuggestions()
         localParagraphs()
         try logs(root)
+        try cliProgressChecks()
         try agentReplies(root)
         try typedDesktopTurns(root)
         try typedCLITurns(root)
@@ -4332,7 +4849,7 @@ private func exerciseReplySurface() {
 // The bundled terminal sends vscode/codex-tui metadata and a "user"
 // trigger. The history prompt and the typed rollout can arrive either way.
 @MainActor private func typedCLITurns(_ root: URL) throws {
-    step("Codex CLI typed local turns, history reconciliation and final-only export")
+    step("Codex CLI typed local turns, history reconciliation and ordered progress export")
     let base = root.appendingPathComponent("cli-typed")
     let sessions = base.appendingPathComponent("sessions")
     try Vault.makePrivate(sessions)
@@ -4378,7 +4895,11 @@ private func exerciseReplySurface() {
     try write(["type":"message","role":"assistant","phase":"final_answer","content":[["type":"output_text","text":a]]],type:"response_item")
     r.pollHistories(drain:true)
     check(r.entries == [parent],"new CLI and history collapse before completion with desktop collection off")
+    check(r.pendingChatPreview(parent.id) == "Progress","show a typed CLI update before final completion")
+    check(r.transcripts.first?.turns.first?.id == parent.id && r.transcripts.first?.replyCount == 0,
+          "the first pending progress update is reachable from Agent transcripts")
     try complete("first",a); try complete("first",a)
+    check(r.pendingChatPreview(parent.id) == nil,"completion clears transient CLI updates")
     check(r.entries.count == 2 && r.entries.first?.replyTo == parent.id && r.entries.first?.text == a &&
           r.entries.allSatisfy { $0.source == Tool.codex.rawValue },"typed CLI reply preserves actual history ID, source and text")
     try begin("next","Another prompt"); try agent("next","Second reply"); try complete("next","Second reply")
@@ -4386,6 +4907,13 @@ private func exerciseReplySurface() {
     try submitted("Another prompt")
     check(r.entries.count == 4 && next?.method == .codex && r.entries.first?.replyTo == next?.id,
           "late history does not duplicate a typed CLI-only turn")
+    check(r.transcripts.count == 1 && r.transcripts.first?.replyCount == 2 &&
+          r.transcripts.first?.label.hasPrefix("Codex CLI · ") == true &&
+          r.entries.compactMap(\.conversationId).count == 4 && Set(r.entries.compactMap(\.conversationId)).count == 1,
+          "the same CLI thread has a single local conversation in both arrival orders")
+    r.reviewing = true; r.reviewingTranscripts = true
+    try render(r,"cli-transcript")
+    r.reviewing = false; r.reviewingTranscripts = false
     try begin("blocked","Discarded",trigger:"automation"); try agent("blocked","Wrong"); try complete("blocked","Wrong")
     try begin("other","Mismatched thread"); try agent("other","Wrong",from:other); try complete("other","Wrong")
     try begin("partial","Interrupted"); try agent("partial","Wrong"); try write(["type":"turn_aborted"]); try complete("partial","Wrong")
@@ -4409,7 +4937,14 @@ private func exerciseReplySurface() {
     check(r.finishExport(to:out),"export typed CLI replies")
     let data = String(decoding:try Data(contentsOf:out),as:UTF8.self)
     check(!data.contains(thread) && !data.contains("Private context") && !data.contains("Wrong") &&
-          !data.contains("Progress") && data.contains("agent_session_reply"),"export excludes provider IDs and intermediate text")
+          data.contains("Progress") && data.contains("agent_session_reply"),"export keeps public updates and excludes provider IDs and context")
+    let exported = try Data(contentsOf:out).split(separator:10).map { try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any] }
+    let timeline = exported.first { $0["text"] as? String == a }?["assistantMessages"] as? [[String:String]]
+    check(timeline == [["phase":"progress","text":"Progress"],["phase":"final","text":a]],
+          "typed CLI JSONL keeps the final answer separate from ordered progress")
+    check(exported.first { $0["text"] as? String == a }?["fullText"] as? String == "Progress\n\n" + a &&
+          exported.allSatisfy { $0["role"] as? String == "assistant" || $0["fullText"] == nil },
+          "only agent responses include the single combined transcript")
 }
 
 @MainActor private func typedDesktopTurns(_ root: URL) throws {
@@ -4705,6 +5240,42 @@ private func openCLIStyleList() {
     let assistant = ReplyFixture("AXHeading",nil,"ChatGPT said:")
     let prefix = [heading,q,button("Copy message"),assistant]
     let base = ChatBaseline(page:window,route:nil,tail:[],windowOnly:true,workColumn:true)
+    do {
+        let longPrompt = String(repeating:"blue kite ",count:35) + "over water"
+        func frameFor(_ s:String, count:Int? = nil, caret:Int? = nil, age:Double = 0.07) -> Snapshot? {
+            var range = CFRange(location:caret ?? s.utf16.count,length:0)
+            let raw = AXValueCreate(.cfRange,&range)!
+            return FieldReader.codexFrame([count ?? s.utf16.count,NSAttributedString(string:s),raw],age:age)
+        }
+        var growing = FieldDraft(frameFor("")!,source:Policy.chatName)
+        for n in stride(from:12,through:longPrompt.count,by:12) {
+            let frame = frameFor(String(longPrompt.prefix(n)))!
+            _ = growing.observe(frame,recentActivity:frame.activityAge! < Snapshot.recentActivityWindow)
+        }
+        check(growing.entry?.text == longPrompt && growing.entry?.edit?.basis.wholeComposer == true,
+              "a 360-character composer remains one whole draft")
+        check(frameFor("kite 🪁")?.selection.location == 7 && frameFor("abc",count:2) == nil &&
+              frameFor("abc",caret:5) == nil && FieldReader.codexFrame([3,"abc",NSNull()],age:0.02) == nil,
+              "batched reads validate UTF-16 count, range type and bounds")
+        let stale = frameFor(longPrompt+"x",age:3)!
+        check(growing.observe(stale,recentActivity:stale.activityAge! < Snapshot.recentActivityWindow) == .rejected,
+              "a consistent frame alone does not authorize an edit")
+        let update = "Checking the forecast."
+        func progress(_ actions:[ReplyFixture], _ tail:[ReplyFixture], target:String = longPrompt) -> DesktopReplySample {
+            pane.childrenInChat = [heading,text(longPrompt)] + actions + tail
+            return WorkConversation.read(editor,window:window,frame:frame,before:base,prompt:target,sawStop:false)
+        }
+        for actions in [[button("Copy message"), button("Edit")], [button("Edit prompt"), button("Copy")]] {
+            let live = progress(actions,[text(update),text("Read files"),text("Tool output")])
+            check(live.status == .streaming && live.wholeUserBubble && live.preview == update && live.answer == nil,
+                  "both prompt actions precede live text and the tool row terminates it")
+            let blocked = progress(actions,[text("Read files"),text("Tool output")])
+            check(blocked.preview == nil && blocked.answer == nil,"never preview the contents of a tool row")
+            let shorter = progress(actions,[text(update)],target:String(longPrompt.dropLast()))
+            check(shorter.preview == nil && shorter.user == nil,"a prompt prefix cannot start a preview")
+        }
+        pane.childrenInChat = []
+    }
     // The composer initially has a placeholder character. Only the
     // inserted span is owned until a complete prompt is corroborated.
     func feed(_ s:String) { r.observe(.field(key,Policy.chatName,snap(s,0),true)) }
@@ -4769,6 +5340,9 @@ private func openCLIStyleList() {
               messages?.compactMap{$0["phase"]} == ["progress","progress","final"] &&
               messages?.compactMap{$0["text"]} == updates+[answer],
               "saved and exported updates keep their order, without partial text or activity labels")
+        let full = (updates+[answer]).joined(separator:"\n\n")
+        check(row["fullText"] as? String == full && saved.fullResponse(excluding:[id]) == nil &&
+              saved.fullResponse(excluding:[saved.id]) == nil, "a combined reply obeys both exclusion choices")
         r.reviewing = true
         try render(r,"reply-updates")
         r.policy.earlierChatGPT = true
@@ -4782,6 +5356,10 @@ private func openCLIStyleList() {
                   r.exportRecords.first{$0.first.replyTo == id}?.first.allUpdates == updates,
                   "recovery fills a missing update in place and leaves only the original observations selected")
             if let recovered {
+                var copied: String?
+                func receive(_ text: String) -> Bool { copied = text; return true }
+                check(r.copyFullReply(saved.id,write:receive) && copied == full,
+                      "copy keeps selected updates and excludes unchecked history")
                 let file = path.appendingPathComponent("reply-before-inclusion.jsonl")
                 let vault = try Vault(base:path.appendingPathComponent("test-records"))
                 for item in r.entries { try vault.put(item) }
@@ -4793,6 +5371,13 @@ private func openCLIStyleList() {
                 r.setIncluded(recovered.id,true)
                 check(r.acceptHistory(batch) == 0 && r.exportRecords.first{$0.first.replyTo == id}?.first.allUpdates == earlier,
                       "selecting recovered updates survives a repeated scan without duplication")
+                check(r.copyFullReply(saved.id,write:receive) && copied == (earlier+[answer]).joined(separator:"\n\n"),
+                      "copy puts selected historical and live updates before the final answer once")
+                r.setIncluded(saved.id,false)
+                copied = nil
+                check(!r.copyFullReply(saved.id,write:receive) && copied == nil,"an excluded reply leaves the clipboard untouched")
+                r.setIncluded(saved.id,true)
+                check(!r.copyFullReply(saved.id,write:{ _ in false }),"clipboard errors reach the copy control")
                 r.setIncluded(recovered.id,false)
                 try render(r,"reply-recovered")
             }
@@ -5112,6 +5697,94 @@ private func openCLIStyleList() {
     let saved = exported.filter { $0["role"] as? String == "assistant" }
     check(saved.count == 1 && saved.first?["text"] as? String == answer && saved.first?["replyTo"] as? String == id.uuidString,
           "a single linked assistant message in the real JSONL export")
+
+    // A fresh conversation may expose only row 1 while reporting a total of
+    // two. The second row must not then be mistaken for pre-existing history.
+    let checkRoot = root.appendingPathComponent("numbered-claude-live")
+    let capture = Recorder(options:Options(["--show"]),base:checkRoot,simulated:true)
+    capture.appear()
+    capture.simulateAccess(true,screen:false)
+    capture.policy = TestSource.claude.policy
+    capture.policy.agentReplies = true
+    capture.confirmSetup()
+    var cursor = ClaudeCursor()
+    cursor.openedNewChat(in:window.identity)
+    let sent = group([group([]),Node("AXHeading",children:[text("You said: " + question)]),
+                      group([text(question),button("Show message actions")])],"Message 1 of 2")
+    rows.childrenInChat = [sent,group([])]
+    func observe() throws -> ClaudeFrame {
+        try cursor.read(page:page,window:window.identity,route:"one",importRoute:nil)
+    }
+    do {
+        var steps = ClaudeUpdates()
+        let first = "I checked the wind.", second = "Now measuring the waves."
+        let full = first + "\n\n" + second + "\n\n" + answer
+        for sample in ["I checked",first,first,first+"\n\n"+second,first+"\n\n"+second] { steps.observe(sample) }
+        let result = steps.completed(ClaudeExchange(index:1,prompt:question,answer:full))
+        check(result.progress == [first,second] && result.answer == answer && result.fullText == full,
+              "Claude checkpoints become separate ordered progress without repeating the final answer")
+        var collapsed = ClaudeUpdates()
+        for sample in ["token=private","token=private",first,first] { collapsed.observe(sample) }
+        let restored = collapsed.completed(ClaudeExchange(index:1,prompt:question,answer:answer))
+        check(restored.progress == [first] && restored.answer == answer,"visible progress retained after collapse without suspect content")
+        var chunk = ClaudeUpdates()
+        chunk.observe("There’s"); chunk.observe("There’s")
+        check(chunk.completed(ClaudeExchange(index:1,prompt:question,answer:answer)).progress == nil,
+              "stable partial text in the same paragraph never becomes another step")
+    }
+    let pending = try observe()
+    check(pending.exchanges.isEmpty,"do not save Claude's unfinished numbered turn")
+    let checkpoint = "I’ll check the sea chart."
+    composer.childrenInChat = [group([editor]),button("Stop generating")]
+    rows.childrenInChat = [sent,group([group([Node("AXHeading","",label:"Claude responded: " + checkpoint),
+        button("Activity"),text("A hidden control label"),group([text(checkpoint)])])],"Message 2 of 2")]
+    let early = try observe()
+    capture.receiveClaude(early)
+    let later = try observe()
+    check(early.preview == checkpoint && later.preview == checkpoint && capture.entries.isEmpty &&
+          capture.claudePreview == checkpoint, "streaming Claude text is available before completion but kept out of stored entries")
+    let nextPreview = "The coast was dark."
+    rows.childrenInChat = [sent,group([group([Node("AXHeading","",label:"Claude responded: " + nextPreview),
+        group([text(nextPreview)])])],"Message 2 of 2")]
+    let replaced = try observe()
+    check(replaced.preview == checkpoint + "\n\n" + nextPreview && capture.entries.isEmpty,
+          "Claude keeps the previous public update visible while its replacement streams")
+    composer.childrenInChat = [group([editor]),button("Use voice mode")]
+    let end = "The last sentence is different each time. 🧭"
+    let body = "The coast was dark. Two ships passed."
+    rows.childrenInChat = [sent,group([group([Node("AXHeading","",label:"Claude responded: The coast was dark."),
+                   text(body),group([text(end)]),bar([button("Copy"),button("Read aloud")])])],"Message 2 of 2"),group([])]
+    let initialPass = try observe()
+    let stablePass = try observe()
+    check(initialPass.exchanges.isEmpty && stablePass.exchanges.count == 1,"require a completed stable Claude pair")
+    capture.receiveClaude(stablePass)
+    capture.receiveClaude(stablePass)
+    capture.pause()
+    check(capture.entries.first?.progressMessages == [checkpoint] && capture.claudePreview == nil,
+          "the public Claude checkpoint survives collapse once, and pausing removes previews")
+    check(capture.entries.first?.fullResponse() == [checkpoint,body,end].joined(separator:"\n\n"),
+          "Claude desktop response text keeps the previous update and completed answer once")
+    check(capture.reviewGroups.count == 1 && capture.entries.count == 2 &&
+          capture.entries.first?.text == body + "\n\n" + end && capture.entries.last?.text == question,
+          "the original Write review keeps a matched complete pair without a keypress or duplicate")
+    check(capture.transcripts.count == 1 && capture.transcripts.first?.replyCount == 1,"group Claude by local conversation identity")
+    let formal = Node("AXList",children:[
+        group([Node("AXListMarker","• "),text("m′ = m, so m(1) = e.")]),
+        group([Node("AXListMarker","• "),text("m′ = m(t) − m(t−1).")])
+    ])
+    let beforeList = "Two checkpoints."
+    let afterList = "The answer is e² − e."
+    rows.childrenInChat = [sent,group([group([Node("AXHeading","",label:"Claude responded: Two checkpoints."),
+        button("Working through the math"),group([text("Activity A."),text("Activity B."),text("Activity C."),text("Activity D.")]),
+        group([text(beforeList)]),formal,button("Check a calculation"),
+        text(afterList),bar([button("Copy"),button("Good response")])])],"Message 2 of 2")]
+    let withList = try cursor.read(page:page,window:window.identity,route:"one",importRoute:"one")
+    check(withList.exchanges.first?.answer == [beforeList,"• m′ = m, so m(1) = e.","• m′ = m(t) − m(t−1).",afterList].joined(separator:"\n\n"),
+          "a multi-stage answer keeps both list items, drops activity buttons and retains its last line")
+    let completed = root.appendingPathComponent("claude-chat.jsonl")
+    check(capture.finishExport(to:completed),"Write desktop export after direct capture")
+    let data = try String(contentsOf:completed,encoding:.utf8)
+    check(data.contains(end) && data.contains(question) && !data.contains("claude.ai/chat"),"no chat address in exported turns")
 }
 
 @MainActor private func codexHookReplies(_ root: URL) throws {

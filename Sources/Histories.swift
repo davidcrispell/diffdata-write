@@ -14,12 +14,29 @@ enum Tool: String, CaseIterable, Codable {
     static func allowedPrompt(_ prompt: String) -> Bool {
         let text = prompt.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
         return !["/", "!", "<system-", "<command-", "<task-notification>", "<local-command",
-                 "<teammate-message>", "<environment_context>", "<turn_aborted>", "[request interrupted by user"]
+                 "<teammate-message", "<environment_context>", "<turn_aborted>", "<subagent_notification>",
+                 "<permissions instructions>", "# agents.md instructions", "[request interrupted by user"]
             .contains(where:text.hasPrefix)
+    }
+    // Claude Code writes user-role records for hooks and generated summaries,
+    // too. Apply the same filter to a history row and a direct session prompt.
+    // Older clients omit origin. An absent entrypoint still needs corroboration
+    // from history before a transcript can be attributed to the CLI.
+    static func directClaudePrompt(_ row: [String:Any]) -> Bool {
+        if let client = row["entrypoint"], !(client is NSNull), client as? String != "cli" { return false }
+        if let origin = row["origin"], !(origin is NSNull) {
+            let kind = (origin as? [String:Any])?["kind"] as? String ?? origin as? String
+            guard kind == "human" || kind == "user" else { return false }
+        }
+        let flags = ["isMeta","isSynthetic","isApiErrorMessage","isSidechain","isCompactSummary","isVisibleInTranscriptOnly"]
+        let links = ["agentId","agentName","toolUseResult","sourceToolAssistantUUID","sourceToolUseID","parentToolUseID"]
+        return !flags.contains { row[$0] as? Bool == true } &&
+            links.allSatisfy { row[$0] == nil || row[$0] is NSNull }
     }
     func parse(_ data: Data, since: Date, now: Date) -> Entry? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["role"] == nil, object["type"] == nil, object["message"] == nil,
+              self != .claude || Self.directClaudePrompt(object),
               let time = object[self == .codex ? "ts" : "timestamp"] as? NSNumber,
               let prompt = object[self == .codex ? "text" : "display"] as? String else { return nil }
         let stamp = Date(timeIntervalSince1970: time.doubleValue / (self == .codex ? 1 : 1000))
@@ -38,17 +55,25 @@ struct HistoryTail {
     let url: URL
     let since: Date
     private let session: Bool
+    private let desktopOnly: Bool
     private var channel: CodexChannel?
     private var turn = AgentTurn()
     private var codexItems = CodexItemTurn()
+    var progressPreview: (UUID,String)? {
+        guard !warning else { return nil }
+        return codexItems.delivery == .items ? codexItems.preview : turn.preview
+    }
     private var inode: ino_t?
     private var offset: off_t = 0
     private var pending = Data()
     private var oversize = false
     private(set) var available = false
     private(set) var warning = false
-    init(_ tool: Tool, at path: URL? = nil, now: Date = Date(), session: Bool = false, newFile: Bool = false) {
+    init(_ tool: Tool, at path: URL? = nil, now: Date = Date(), session: Bool = false, newFile: Bool = false,
+         desktopOnly: Bool = false) {
         self.session = session
+        self.desktopOnly = desktopOnly
+        if desktopOnly { codexItems.interrupt() }
         self.tool = tool
         url = path ?? tool.path
         since = now
@@ -83,22 +108,30 @@ struct HistoryTail {
                 switch payload["type"] as? String {
                 case "task_started","turn_started":
                     turn.reset()
+                    if desktopOnly {
+                        guard let attribution = payload["turn_attribution"] as? [String:Any],
+                              let trigger = attribution["turn_trigger"] as? String,
+                              ["composer","edit_user_message"].contains(trigger)
+                        else { codexItems.interrupt(); return nil }
+                    }
                     codexItems.start(payload,channel:channel,eligible:date(since) != nil)
-                case "turn_aborted","task_aborted","error":
+                case "turn_aborted","task_aborted","turn_failed","error":
                     codexItems.interrupt(); turn.reset()
                 case "user_message":
                     codexItems.selectLegacy()
                 case "item_completed":
+                    guard AgentTurn.visible(row) else { codexItems.interrupt(); turn.reset(); return nil }
                     return codexItems.item(payload,channel:channel,thread:turn.thread,date:date(since))
                 case "task_complete","turn_complete":
                     if codexItems.delivery == .items {
+                        guard AgentTurn.visible(row) else { codexItems.interrupt(); return nil }
                         return codexItems.complete(payload,date:date(since))
                     }
                 default: break
                 }
             }
         }
-        guard codexItems.delivery == .legacy || codexItems.delivery == .unknown else { return nil }
+        guard !desktopOnly, codexItems.delivery == .legacy || codexItems.delivery == .unknown else { return nil }
         return turn.consume(data,tool:.codex,channel:channel,policy:policy,since:since,now:now)
     }
     private mutating func oversizedLine() {
@@ -132,12 +165,12 @@ struct HistoryTail {
         return StreamMessage(entry:e,thread:thread)
     }
     mutating func messages(policy: Policy? = nil, now: Date = Date(), drain: Bool = false) -> [StreamMessage] {
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        let fd = open(url.path, O_RDONLY | (desktopOnly ? O_NOFOLLOW_ANY : O_NOFOLLOW) | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { available = false; warning = errno != ENOENT; return [] }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_uid == getuid() else { warning = true; return [] }
+              info.st_uid == getuid(), !desktopOnly || info.st_nlink == 1 else { warning = true; return [] }
         available = true
         if inode != nil && (info.st_ino != inode || info.st_size < offset) || warning {
             // Rewritten history might contain older, including paused, messages.
@@ -149,8 +182,14 @@ struct HistoryTail {
         inode = info.st_ino
         guard info.st_size > offset else { return [] }
         if session && tool == .codex && channel == nil {
-            let detected = CodexChannel.identify(fd,thread:&turn.thread)
+            let detected = CodexChannel.identify(fd,thread:&turn.thread,desktopOnly:desktopOnly)
             if detected != .ignored || info.st_size >= 262144 { channel = detected }
+        }
+        if desktopOnly && channel != .desktop {
+            // A partial header may be completed on the next write. Do not
+            // consume session bodies before identifying the desktop client.
+            offset = info.st_size
+            return []
         }
         if session && tool == .codex && channel == .ignored {
             offset = info.st_size

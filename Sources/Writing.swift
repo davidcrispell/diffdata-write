@@ -77,6 +77,16 @@ struct AssistantTimeline {
         if let last = keys.last, answer.hasPrefix(last) || last.hasPrefix(answer) { result.removeLast() }
         return result.isEmpty ? nil : result
     }
+    // Both readers can see a Codex desktop turn. Keep a single ordered
+    // timeline when a local session confirms a previously visible reply.
+    static func merged(_ visible: [String]?, _ logged: [String]?, before final: String) -> [String]? {
+        guard let visible else { return logged }
+        guard let logged else { return visible }
+        var combined = Self()
+        combined.observe(visible)
+        combined.observe(logged)
+        return combined.updates(before:final)
+    }
     static func valid(_ list: [String]) -> Bool {
         !list.isEmpty && list.reduce(0,{ $0 + $1.utf8.count }) <= limit && list.allSatisfy(allowed)
     }
@@ -137,6 +147,21 @@ struct Entry: Identifiable, Codable, Equatable {
     var recoveredUpdates: RecoveredUpdates? = nil
     var allUpdates: [String]? { recoveredUpdates?.messages ?? progressMessages }
     var text: String { fragments.joined(separator: "\n") }
+    // Derive the plain-text response at the point of use. In particular,
+    // never persist a second copy of unchecked history in the live reply.
+    func fullResponse(excluding excluded: Set<UUID> = []) -> String? {
+        guard method.isReply, fragments.count == 1, let parent = replyTo,
+              !excluded.contains(id), !excluded.contains(parent),
+              history.map({ !excluded.contains($0.before) }) ?? true else { return nil }
+        let updates: [String]?
+        if let recoveredUpdates, !excluded.contains(recoveredUpdates.id) {
+            updates = recoveredUpdates.messages
+        } else {
+            updates = progressMessages
+        }
+        guard let updates else { return text }
+        return (updates + [text]).joined(separator:"\n\n")
+    }
     var canHaveReply: Bool {
         switch method {
         case .prompt, .codex, .claude, .earlierPrompt: return true
@@ -148,7 +173,10 @@ struct Entry: Identifiable, Codable, Equatable {
     }
     var valid: Bool {
         if progressMessages != nil || recoveredUpdates != nil {
-            guard source == Policy.chatName, method.isReply,
+            let cli = method == .response && (source == Tool.claude.rawValue || source == Tool.codex.rawValue)
+            let desktop = source == Policy.chatName || (source == "Claude" && !method.isEarlier)
+            guard method.isReply, userAttached != true, cli || desktop,
+                  recoveredUpdates == nil || source == Policy.chatName,
                   progressMessages.map(AssistantTimeline.valid) ?? true,
                   recoveredUpdates.map({ $0.id != id && AssistantTimeline.valid($0.messages) }) ?? true else { return false }
         }
@@ -197,8 +225,14 @@ struct Vault {
         e.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return e
     }
-    private func path(_ id: UUID) -> URL {
-        directory.appendingPathComponent(id.uuidString + ".json")
+    // Only new observations made under an accepted Focus setup have a
+    // seven-day lifetime. Switching setups never changes an older row's term.
+    private func path(_ id: UUID, focus: Bool = false) -> URL {
+        directory.appendingPathComponent(id.uuidString + (focus ? ".focus.json" : ".json"))
+    }
+    static func focusID(_ file: URL) -> UUID? {
+        guard file.lastPathComponent.hasSuffix(".focus.json") else { return nil }
+        return UUID(uuidString:String(file.lastPathComponent.dropLast(".focus.json".count)))
     }
     func all() throws -> [Entry] { try Self.readEntries(in:directory) }
     static func readEntries(in directory:URL) throws -> [Entry] {
@@ -214,7 +248,7 @@ struct Vault {
         var modified = [UUID:Date]()
         let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])
         let entries = try urls.compactMap { url -> Entry? in
-            guard url.pathExtension == "json", let id = UUID(uuidString: url.deletingPathExtension().lastPathComponent),
+            guard url.pathExtension == "json", let id = Self.focusID(url) ?? UUID(uuidString: url.deletingPathExtension().lastPathComponent),
                   try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]).isRegularFile == true,
                   try url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { return nil }
             let entry = try decoder.decode(Entry.self, from: Data(contentsOf: url))
@@ -229,15 +263,17 @@ struct Vault {
             return a.id.uuidString > b.id.uuidString
         }
     }
-    func put(_ entry: Entry) throws {
+    func put(_ entry: Entry, focus: Bool = false) throws {
         guard entry.valid else { throw CocoaError(.fileWriteInvalidFileName) }
-        let url = path(entry.id)
+        let limited = path(entry.id,focus:true)
+        let url = focus || FileManager.default.fileExists(atPath:limited.path) ? limited : path(entry.id)
         try encoder.encode(entry).write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
     func remove(_ id: UUID) throws {
-        let url = path(id)
-        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
+        for url in [path(id),path(id,focus:true)] where FileManager.default.fileExists(atPath:url.path) {
+            try FileManager.default.removeItem(at:url)
+        }
     }
     func export(_ entries: [Entry], to url: URL) throws {
         try export(records:WritingRecord.group(entries),to:url)
@@ -264,6 +300,9 @@ struct Snapshot {
     static let recentActivityWindow: TimeInterval = 0.85
     var activityAge: TimeInterval? = nil
     var inferredCaret = false
+    // The focused Signal editor reported both an empty Quill state and a
+    // zero count before its AX ancestry was verified in this very read.
+    var signalStartedEmpty = false
     var valid: Bool {
         let length = value.utf16.count
         return length <= 250_000 && selection.location >= 0 && selection.location <= length &&
@@ -1031,13 +1070,29 @@ struct ComposerRetry {
                     draft.capitalizedAppend(from:sample,to:next) ||
                     (activeTail && draft.revisesPendingLetter(from:sample,to:next)) ||
                     draft.appendsToPending(next,after:sample) else { return .split }
+            if activityReturned {
+                // A late clock update on an unchanged Signal value is
+                // provisional. Only a literal append can confirm it.
+                if repeated { lastRead = now; return .wait }
+                guard draft.growsAtEnd(next,after:sample,limit:12) else { return .split }
+            }
             if recent {
                 // A stable value needs a signal near the first change.
                 // A new, compatible edit can also confirm a growing run.
                 let signal = now.addingTimeInterval(-age)
                 let offset = signal.timeIntervalSince(time)
                 guard age < Snapshot.recentActivityWindow, signal.timeIntervalSince(priorActivity) > 0.1,
-                      offset >= -0.55, offset <= 0.1 || !repeated else { return .split }
+                      offset >= -0.55 else { return .split }
+                if repeated && offset > 0.1 {
+                    // Signal can show the first letter or a space before
+                    // macOS advances its clock. Don't turn that character
+                    // into prefill while waiting for the next AX edit.
+                    guard draft.source == "Signal", change == .addition,
+                          draft.growsAtEnd(sample,limit:2) else { return .split }
+                    activityReturned = true
+                    lastRead = now
+                    return .wait
+                }
                 return .resume
             }
             lastRead = now

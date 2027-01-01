@@ -5,7 +5,7 @@ import Darwin
 // interactive sessions. Never treat arbitrary response_item / role:user blocks as prompts.
 enum CodexChannel {
     case desktop, terminal, ignored
-    static func classify(_ row: Data) -> CodexChannel {
+    static func classify(_ row: Data, desktopOnly: Bool = false) -> CodexChannel {
         guard let meta = try? JSONSerialization.jsonObject(with:row) as? [String:Any],
               meta["type"] as? String == "session_meta", let header = meta["payload"] as? [String:Any],
               let source = (header["source"] as? String)?.lowercased(),
@@ -15,12 +15,32 @@ enum CodexChannel {
         // Both clients can produce non-interactive rollouts. Older direct
         // sessions omit thread_source.
         if let kind = header["thread_source"], !(kind is NSNull), (kind as? String) != "user" { return .ignored }
-        if source == "cli" || (source == "vscode" && ["codex-tui","codex_cli_rs"].contains(who)) { return .terminal }
+        let standalone = ["parent_thread_id","agent_role","forked_from_id"].allSatisfy {
+            header[$0] == nil || header[$0] is NSNull
+        }
+        if desktopOnly {
+            // Generic vscode/app_server headers also occur in unrelated IDEs.
+            // A desktop trial cannot admit those, terminal turns or forks.
+            guard let id = header["id"] as? String, UUID(uuidString:id) != nil,
+                  standalone,
+                  header["session_id"] == nil || header["session_id"] as? String == id,
+                  ["vscode","desktop","codex_desktop","appserver","app_server"].contains(source),
+                  ["codex desktop","codex_desktop","codex-desktop"].contains(who) else { return .ignored }
+            return .desktop
+        }
+        if source == "cli" || (source == "vscode" && ["codex-tui","codex_cli_rs"].contains(who)) {
+            guard standalone else { return .ignored }
+            if let session = header["session_id"], !(session is NSNull) {
+                guard let raw = session as? String, let id = UUID(uuidString:raw),
+                      (header["id"] as? String).flatMap(UUID.init(uuidString:)) == id else { return .ignored }
+            }
+            return .terminal
+        }
         if ["vscode", "desktop", "codex_desktop", "appserver", "app_server"].contains(source) { return .desktop }
         return .ignored
     }
 
-    static func identify(_ fd: Int32, thread: inout UUID?) -> CodexChannel {
+    static func identify(_ fd: Int32, thread: inout UUID?, desktopOnly: Bool = false) -> CodexChannel {
         // Consult just the metadata line when this file first grows.
         var header = Data()
         while header.count < 262144 {
@@ -35,7 +55,7 @@ enum CodexChannel {
                    let meta = row["payload"] as? [String:Any], let key = meta["id"] as? String {
                     thread = UUID(uuidString:key)
                 }
-                return classify(header)
+                return classify(header,desktopOnly:desktopOnly)
             }
             header.append(bytes)
         }
@@ -52,7 +72,7 @@ enum CodexChannel {
         return prompt(text,at:time)
     }
     func prompt(_ text: String, at time: Date) -> Entry? {
-        guard self != .ignored else { return nil }
+        guard self != .ignored, self != .terminal || Tool.allowedPrompt(text) else { return nil }
         let trimmed = text.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
         let reserved = ["<environment_context>", "<permissions instructions>", "<turn_aborted>", "<subagent_notification>", "<system", "<developer", "<instructions>", "# agents.md instructions", "<user_instructions>", "<collaboration_mode>", "<automations", "<app-context>"]
         guard !reserved.contains(where:trimmed.hasPrefix), !trimmed.hasPrefix("/") else { return nil }
@@ -74,6 +94,11 @@ struct CodexItemTurn {
     private var users = Set<String>()
     private var prompt: StreamMessage?
     private var finalText: String?
+    private var progress = AssistantTimeline()
+    var preview: (UUID,String)? {
+        guard let id = prompt?.link?.saved, !progress.messages.isEmpty else { return nil }
+        return (id,progress.messages.joined(separator:"\n\n"))
+    }
 
     mutating func start(_ payload: Object, channel: CodexChannel, eligible: Bool) {
         self = Self()
@@ -107,22 +132,25 @@ struct CodexItemTurn {
             // sensitive or contains no text. Never fall back to an older one.
             prompt = nil
             finalText = nil
+            progress = AssistantTimeline()
             guard let parts = item["content"] as? [Object] else { return nil }
             let texts = parts.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
             let text = texts.joined(separator:"\n")
-            guard channel != .terminal || Tool.allowedPrompt(text),
-                  let entry = channel.prompt(text,at:date) else { return nil }
+            guard let entry = channel.prompt(text,at:date) else { return nil }
             let message = StreamMessage(entry:entry,thread:thread,link:TurnLink())
             prompt = message
             return message
         }
         guard let prompt, date >= prompt.entry.updatedAt else { return nil }
         finalText = nil
-        guard item["phase"] as? String == "final_answer",
+        guard let phase = item["phase"] as? String, phase == "final_answer" || phase == "commentary",
+              AgentTurn.visible(item), AgentTurn.visible(payload),
               let parts = item["content"] as? [Object], !parts.isEmpty,
-              parts.allSatisfy({ $0["type"] as? String == "Text" && $0["text"] is String }) else { return nil }
+              parts.allSatisfy({ $0["type"] as? String == "Text" && $0["text"] is String && AgentTurn.visible($0) })
+        else { return nil }
         let body = parts.compactMap { $0["text"] as? String }.joined()
-        if body.utf8.count <= Guard.maxText && !Guard.suspect(body) { finalText = body }
+        if phase == "commentary" { progress.observe([body]) }
+        else if AssistantTimeline.allowed(body) { finalText = body }
         return nil
     }
 
@@ -130,11 +158,13 @@ struct CodexItemTurn {
         defer { interrupt() }
         // Several "final" messages can precede the end of a steered turn.
         // Wait for completion and require agreement with the last one.
-        guard delivery == .items, let turnID, payload["turn_id"] as? String == turnID,
+        guard delivery == .items, AgentTurn.visible(payload),
+              payload["phase"] as? String != "commentary", payload["channel"] as? String != "commentary",
+              let turnID, payload["turn_id"] as? String == turnID,
               let prompt, let date, date >= prompt.entry.updatedAt, let finalText,
               payload["last_agent_message"] == nil || payload["last_agent_message"] as? String == finalText else { return nil }
         let answer = Entry(id:UUID(),source:prompt.entry.source,method:.response,startedAt:date,updatedAt:date,
-                           fragments:[finalText],replyTo:prompt.entry.id)
+                           fragments:[finalText],replyTo:prompt.entry.id,progressMessages:progress.updates(before:finalText))
         return answer.valid ? StreamMessage(entry:answer,link:prompt.link) : nil
     }
 }
@@ -144,12 +174,15 @@ struct SessionFiles {
     private let policy: Policy
     private let root: URL
     private let since: Date
+    private let desktopOnly: Bool
     private var files = [URL: HistoryTail]()
+    var progressPreviews: [(UUID,String)] { files.values.compactMap(\.progressPreview) }
     private var lastScan = Date.distantPast
     private(set) var confirmedCLI: Tool?
 
-    init(_ tool: Tool, root: URL, policy: Policy, now: Date) {
+    init(_ tool: Tool, root: URL, policy: Policy, now: Date, desktopOnly: Bool = false) {
         self.tool = tool
+        self.desktopOnly = desktopOnly
         self.policy = policy
         self.root = root
         self.since = now
@@ -170,7 +203,7 @@ struct SessionFiles {
             guard url.pathExtension == "jsonl", files[url] == nil,
                   let attr = try? url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
                   attr.isRegularFile == true, attr.isSymbolicLink != true else { continue }
-            files[url] = HistoryTail(tool,at:url,now:since,session:true,newFile:!initial)
+            files[url] = HistoryTail(tool,at:url,now:since,session:true,newFile:!initial,desktopOnly:desktopOnly)
         }
     }
     mutating func poll(allowTerminal: Bool, now: Date = Date(), drain: Bool = false) -> [StreamMessage] {

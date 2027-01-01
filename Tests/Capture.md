@@ -36,12 +36,31 @@ The runner feeds existing Swift recording and JSONL export code with these value
 
 The simulated day checks temporary storage, ordering, IDs, repeated content, pauses, sleep callbacks, a paused relaunch, a live relaunch and export. Wall-clock runtime, idle resource use, actual OS login, screen capture, crashes and continuous operation still need an enrolled session. In a future voluntary workday trial, check short known samples at the beginning, around a restart or pause and near export. Record coverage by app and time interval, longest unexpected gap, duplicate and extra characters, and any content from a paused period. Count ordinary writing without a known reference as unscored. Do not use the three-minute diagnostic mode as an all-day recorder.
 
+## Live four-source check
+
+For a regular project, use **Configure → Coding agents only** and review the selection before starting. Open **Agent transcripts** to see counts per client. Run two simultaneous CLI sessions with different questions and check that each stays in its own conversation. Pause, resume, and check that no message from the gap appears. The CLI session gets a new local conversation ID on resume.
+
+For an isolated check without changing the main project, use the developer app below.
+
+Run `./check-agents` from the repository root. The first launch builds **DiffData Write Check**. Later launches open the same signed copy. The build number appears inside the window. This is a developer test with a separate temporary local project.
+
+1. Approve Accessibility for **DiffData Write Check** if requested. Start once. Both CLIs read new turns across all folders. Claude desktop and ChatGPT/Codex desktop can include ordinary chats and drafts. Keep unrelated conversations closed while testing.
+2. In each client, send a different open-ended message and compare the actual answer with the captured text. Each client has a reply count. A count alone cannot establish completeness. **Show drafts** reveals otherwise hidden field edits.
+3. **Read open Claude chat** explicitly includes earlier turns in that conversation. Use it only with a test thread. Repeat to check for duplicates. Check long replies with lists and equations separately.
+4. Pause before returning to private work. Resume with **Start**. Quit clears the temporary review. No export, login item or hook installation is needed.
+
+Look for **In progress** while an eligible turn is active, then **Progress 1**, **Progress 2** and **Final answer** on completion. A single reply can have several steps. With a CLI, try an open-ended task that includes a short update before a tool call. With Claude desktop, keep the chat open. Compare the visible checkpoints with the captured text. Try pausing before a turn finishes and check that the incomplete preview disappears.
+
+For a reply with progress, use **Copy full reply**. Check that each public update appears once before the final answer and that the copy excludes the prompt and any unsent edits. In the main Write review, an unchecked history update should stay out of the copy and the exported `fullText`. The separate `text` field should still contain only the answer.
+
+After editing the recorder, `./Tests/build-agent-check --stage` can verify and package the next build while a check is running. Quit the check once its results are no longer needed and run `./check-agents --update`. The updater refuses to replace a running check. It keeps the original app path and bundle identifier. A changed ad hoc signature can still require renewed Accessibility approval. Use the same explicit `DIFFDATA_SIGNING_IDENTITY` for signed development builds. The launcher never resets permissions.
+
 ## Agent replies
 
 In **Configure**, select the clients you use, then choose what to save under **Agent replies**. This choice starts at **Off** for each project, independently of **Select all**.
 
 - **Off** saves writing from selected sources without new replies.
-- **Codex & Claude** saves replies from selected local coding sessions and focused Claude chats. The label changes to **Local Codex** when only Codex is selected, or **On** when **Codex chats** is unselected.
+- **Codex & Claude** saves progress and replies from selected local coding sessions and open Claude chats. The label changes to **Local Codex** when only Codex is selected, or **On** when **Codex chats** is unselected.
 - **Include ChatGPT desktop** adds answers in the desktop app, including Work Mode and ordinary chats. Select **Codex chats** to show this option. You can choose it directly.
 
 Choose **Save and resume** for an existing project. The recording window shows whether ChatGPT desktop replies are on. Changing the scope, pausing, sleep and restarting can discard unfinished matches. Turning replies off leaves earlier records in place. In **Review writing**, deselect a reply to retain just the prompt, or use **Exclude replies** to deselect all saved replies. Excluding or deleting a prompt also excludes or deletes its reply.
@@ -50,10 +69,10 @@ Existing projects keep the scope they chose. On build 28, **Include agent replie
 
 | Selected source | Evidence for a reply |
 | --- | --- |
-| Codex CLI | A final assistant message or completed turn after a new user event in the same local session. An intervening tool call discards tentative progress text. |
+| Codex CLI | A final assistant message or completed turn after a new user event in the same local session. Explicit commentary is saved as progress. A tool call disqualifies an unmarked tentative answer. |
 | Codex chats | For local desktop sessions with completed message items, Write links the last final answer to the latest user message in that turn and waits for turn completion. ChatGPT desktop can also use the text shown by the foreground app when that option is selected. |
-| Claude Code | Text from a completed local turn. New blocks with the same message identifier can arrive before an empty stop record. If the client is unspecified, Write requires a matching CLI history entry in that session. |
-| Claude desktop | Identified local desktop coding sessions use the transcript. Ordinary chats use the focused desktop reader. |
+| Claude Code | Public assistant text preceding tool use can be retained as progress. New blocks with the same message identifier can arrive before an empty stop record. If the client is unspecified, Write requires a matching CLI history entry in that session. |
+| Claude desktop | Identified local desktop coding sessions use the transcript. Ordinary chats use the numbered message reader. A visible checkpoint must persist across two samples and match the completed turn. Short-lived messages may be missed. |
 
 ### Checking a visible answer
 

@@ -9,13 +9,15 @@ struct Policy: Codable, Equatable {
     ]
     static let codexID = "com.openai.codex"
     static let slackID = "com.tinyspeck.slackmacgap"
+    static let signalID = "org.whispersystems.signal-desktop"
+    static func isSignal(_ id: String) -> Bool { id == signalID || id == signalID + "-beta" }
     static let chatName = "Codex chats"
     static let claudeID = "com.anthropic.claudefordesktop"
     static let pagesID = "com.apple.iWork.Pages"
     static let notesID = "com.apple.Notes"
     static let textEditID = "com.apple.TextEdit"
     static func isChat(_ source: String) -> Bool {
-        source == chatName || source == "Slack" || source == "Claude"
+        source == chatName || source == "Slack" || source == "Claude" || source == "Signal"
     }
     static func isDocumentEditor(_ source: String) -> Bool {
         source == "Pages" || source == "Notes" || source == "TextEdit"
@@ -25,6 +27,8 @@ struct Policy: Codable, Equatable {
         slackID: "Slack", codexID: chatName, claudeID: "Claude",
         textEditID: "TextEdit", notesID: "Notes", pagesID: "Pages"
     ]
+    // The participant must explicitly select Signal or review an invitation.
+    static let supportedApps = defaults.merging([signalID:"Signal"]) { current,_ in current }
     var apps = defaults
     var domains = Set<String>()
     var docs = true
@@ -84,6 +88,19 @@ struct Policy: Codable, Equatable {
 // The picker projects the existing two permissions. Opening setup or upgrading
 // a project with only agentReplies never grants visible ChatGPT access.
 extension Policy {
+    // Shared by the opt-in preset and the isolated developer check.
+    static var codingAgents: Policy {
+        var policy = Policy()
+        policy.apps = [Self.claudeID:"Claude", Self.codexID:Self.chatName]
+        policy.tools = [.claude,.codex]
+        policy.docs = false
+        policy.vision = false
+        policy.slackWeb = false
+        policy.sessionEvents = true
+        policy.replyScope = .withChatGPT
+        return policy
+    }
+
     enum ReplyScope: Hashable { case off, agents, withChatGPT }
 
     var replyScopes: [ReplyScope] {
@@ -124,22 +141,32 @@ struct FieldID: Equatable {
     let field: AXUIElement
     let context: String
     var composer: ComposerLocation? = nil
+    var signalContainer: AXUIElement? = nil
+    private func sameSignalEditor(_ other: FieldID) -> Bool {
+        if !Policy.isSignal(context) { return true }
+        guard CFEqual(field,other.field) else { return false }
+        switch (signalContainer,other.signalContainer) {
+        case (.none,.none): return true
+        case let (.some(a),.some(b)): return CFEqual(a,b)
+        default: return false
+        }
+    }
     func sameComposer(as other: FieldID) -> Bool {
-        guard pid == other.pid, context == other.context, let composer, let candidate = other.composer else { return false }
+        guard pid == other.pid, context == other.context, sameSignalEditor(other), let composer, let candidate = other.composer else { return false }
         return composer.matches(candidate)
     }
     // The caller also requires an exact match to an unexpired, saved
     // draft. A live editor can move or lose its geometry while unfocused.
     // A rebuilt one needs a second anchor in the same window.
     func matchesReturningEditor(_ other: FieldID, allowRedraw: Bool) -> Bool {
-        guard pid == other.pid, context == other.context,
+        guard pid == other.pid, context == other.context, sameSignalEditor(other),
               let a = composer, let b = other.composer, CFEqual(a.window,b.window),
               a.role == b.role, (a.identifier ?? "") == (b.identifier ?? "") else { return false }
         if CFEqual(field,other.field) { return true }
         return allowRedraw && (a.identifier?.isEmpty == false || a.matches(b))
     }
     static func == (lhs: FieldID, rhs: FieldID) -> Bool {
-        guard lhs.pid == rhs.pid, lhs.context == rhs.context, CFEqual(lhs.field,rhs.field) else { return false }
+        guard lhs.pid == rhs.pid, lhs.context == rhs.context, CFEqual(lhs.field,rhs.field), lhs.sameSignalEditor(rhs) else { return false }
         switch (lhs.composer,rhs.composer) {
         case let (.some(a),.some(b)): return CFEqual(a.window,b.window)
         case (.none,.none): return true
@@ -160,6 +187,15 @@ enum Reading {
     case field(FieldID, String, Snapshot, Bool)
     case document(DocumentTarget)
     var documentTarget: DocumentTarget? { if case let .document(t) = self { return t }; return nil }
+}
+
+private extension ProbeRead {
+    func recordDirect(_ value: String) {
+        guard !Guard.suspect(value) else { return }
+        row.path = .direct
+        row.directCount = value.utf16.count
+        row.directPrefix = FixtureValue(value)?.prefix
+    }
 }
 
 extension AXUIElement {
@@ -206,11 +242,7 @@ extension AXUIElement {
         let raw = attr("AXValue")
         let direct = (raw as? String) ?? (raw as? NSAttributedString)?.string
         let tracked = composer || native
-        if let probe, let direct, !Guard.suspect(direct) {
-            probe.row.path = .direct
-            probe.row.directCount = direct.utf16.count
-            probe.row.directPrefix = FixtureValue(direct)?.prefix
-        }
+        if let direct { probe?.recordDirect(direct) }
         if tracked, let count, let text = direct, text.utf16.count != count,
            let currentCount = attr("AXNumberOfCharacters") as? Int {
             // The editor can grow between the first count and AXValue.
@@ -263,6 +295,16 @@ extension AXUIElement {
               let first = values.first, AXValueGetType(first) == .cfRange,
               AXValueGetValue(first,.cfRange,&selection) else { return nil }
         return selection
+    }
+    // In a growing Electron composer, a later caret query can already be
+    // describing the next edit. Ask for one frame of the verified editor.
+    // Unsupported attributes fall back to the ordinary range reader.
+    fileprivate func codexFrame() -> Snapshot? {
+        let keys = ["AXNumberOfCharacters","AXValue","AXSelectedTextRange"]
+        var result: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(self,keys as CFArray,[],&result) == .success,
+              let values = result as? [Any] else { return nil }
+        return FieldReader.codexFrame(values,age:FieldReader.activityAge)
     }
     private func composerText(depth: Int, budget: inout Int) -> String? {
         guard depth < 5, budget > 0 else { return nil }
@@ -349,7 +391,90 @@ extension Policy {
     }
 }
 
+// Signal uses the same editor for multiple conversations. Only accept the
+// foreground message composer. Inspect structural information along its parent
+// chain, without visiting siblings, history, titles or the conversation list.
+struct SignalComposer {
+    static func blankEditor(_ classes: [String], count: @autoclosure () -> Int?) -> Bool {
+        classes.contains("ql-editor") && classes.contains("ql-blank") && count() == 0
+    }
+
+    struct Node {
+        let role: String
+        var subrole: String = ""
+        var classes: Set<String> = []
+    }
+
+    static func accepts(_ path: [Node], field: CGRect, web: CGRect) -> Bool {
+        guard let first = path.first, ["AXTextArea","AXTextField","AXGroup","AXText","AXGenericElement"].contains(first.role),
+              path.last?.role == "AXWebArea", path.count <= 32,
+              web.width > 0, web.height > 0, field.width >= min(140,web.width * 0.2), field.height >= 8,
+              web.insetBy(dx:-3,dy:-3).contains(field),
+              field.maxY >= web.minY + 0.75 * web.height else { return false }
+        let markers: Set<String> = ["module-composition-input","module-composition-input__input",
+                                    "module-composition-input__input__scroller","module-composition-input__quill",
+                                    "ConversationView__composition-area"]
+        var composition = false
+        for node in path {
+            let forbidden = ["search","password","secure","dialog","popover","history","timeline",
+                             "profile","view-once-active","view-once-placeholder","toolbar","settings"]
+            if [node.role,node.subrole].contains(where:{ token in forbidden.contains(where:token.lowercased().contains) }) ||
+                node.classes.contains(where:{ token in forbidden.contains(where:token.lowercased().contains) }) { return false }
+            if !node.classes.isDisjoint(with:markers) { composition = true }
+        }
+        if composition { return true }
+        // Some AX trees flatten all of the surrounding Quill groups.
+        return first.role == "AXTextArea" && first.classes.contains("ql-editor") &&
+            field.minY >= web.minY + web.height * 0.65 && field.height <= web.height * 0.2
+    }
+
+    // Keep the container only as an in-memory identity. A different container
+    // starts a fresh baseline even if the app recycles an editor at the same position.
+    static func container(_ editor: AXUIElement, window: AXUIElement) -> AXUIElement? {
+        guard let frame = editor.rect, let bounds = window.rect,
+              bounds.insetBy(dx:-3,dy:-3).contains(frame) else { return nil }
+        var node: AXUIElement? = editor
+        var container = editor
+        var path = [Node]()
+        while let item = node, path.count < 32 {
+            guard let role = item.string("AXRole"),
+                  !["AXWindow","AXSheet","AXMenu","AXDialog","AXToolbar","AXApplication","AXList","AXTable"].contains(role) else { return nil }
+            let classes = Set(item.attr("AXDOMClassList") as? [String] ?? [])
+            path.append(Node(role:role,subrole:item.string("AXSubrole") ?? "",classes:classes))
+            if role == "AXWebArea" {
+                guard let web = item.rect, accepts(path,field:frame,web:web.intersection(bounds)) else { return nil }
+                return container
+            }
+            if !classes.isDisjoint(with:["module-composition-input","ConversationView__composition-area"]) {
+                container = item
+            }
+            node = item.child("AXParent")
+        }
+        return nil
+    }
+
+    static func normalized(_ value: String, count: Int?) -> String? {
+        guard value.utf8.count <= Guard.maxText, !value.utf8.contains(0) else { return nil }
+        guard let count else { return value }
+        if count == 0 { return "" } // Signal can expose its placeholder as AXValue.
+        guard count > 0, !value.isEmpty, abs(count-value.utf16.count) <= 1 else { return nil }
+        return value
+    }
+}
+
 struct FieldReader {
+    static func codexFrame(_ values: [Any], age: TimeInterval) -> Snapshot? {
+        guard values.count == 3, let count = values[0] as? Int, (0...250_000).contains(count),
+              let value = (values[1] as? String) ?? (values[1] as? NSAttributedString)?.string,
+              value.utf16.count == count, CFGetTypeID(values[2] as CFTypeRef) == AXValueGetTypeID(),
+              age.isFinite, age >= 0 else { return nil }
+        let raw = values[2] as! AXValue
+        var range = CFRange()
+        guard AXValueGetType(raw) == .cfRange, AXValueGetValue(raw,.cfRange,&range) else { return nil }
+        let frame = Snapshot(value:value,selection:NSRange(location:range.location,length:range.length),activityAge:age)
+        return frame.valid ? frame : nil
+    }
+
     // An elapsed time only. There is no event tap, key code, key string or event stream.
     static var activityAge: TimeInterval {
         CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
@@ -391,12 +516,13 @@ struct FieldReader {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.12)
         // Request the accessibility tree on supported Electron hosts, without changing preferences.
-        if prepareElectron, ["com.tinyspeck.slackmacgap", "com.openai.codex", "com.anthropic.claudefordesktop", "com.microsoft.VSCode"].contains(id),
+        let signal = Policy.isSignal(id)
+        if prepareElectron, signal || [Policy.slackID, Policy.codexID, Policy.claudeID, "com.microsoft.VSCode"].contains(id),
            app.attr("AXManualAccessibility") as? Bool != true {
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
         func unavailable(_ message: String, _ reason: ProbeRow.Failure) -> Reading {
-            if let source = Policy.defaults[id], Policy.tracksEdits(source) {
+            if let source = Policy.defaults[id] ?? policy.apps[id], Policy.tracksEdits(source) {
                 if probe?.row.failure == nil { probe?.row.failure = reason }
                 return .unavailable(pid,message)
             }
@@ -407,8 +533,13 @@ struct FieldReader {
         var owner: pid_t = 0
         guard AXUIElementGetPid(focus, &owner) == .success, owner == pid || web,
               !focus.protected, focus.attr("AXEnabled") as? Bool != false else { return .idle("Protected field · skipped") }
+        // Check only structural markers here. The first edit can land
+        // during the AX parent walk. Read text only after verifying the
+        // message box and require the very same focused element below.
+        let signalBlank = signal && SignalComposer.blankEditor(
+            focus.attr("AXDOMClassList") as? [String] ?? [], count:focus.attr("AXNumberOfCharacters") as? Int)
         var context = id
-        var source = Policy.defaults[id] ?? policy.apps[id] ?? ""
+        var source = signal ? "Signal" : Policy.defaults[id] ?? policy.apps[id] ?? ""
         if web {
             guard let window = app.child("AXFocusedWindow"),
                   let (url, area) = focus.webContext(window:window,policy:policy),
@@ -426,7 +557,7 @@ struct FieldReader {
                 return .document(DocumentTarget(pid:pid,windowID:number,frame:frame,area:body,context:context))
             }
         }
-        let composer = [Policy.codexID, Policy.slackID, Policy.claudeID].contains(id) || (web && source == "Slack")
+        let composer = signal || [Policy.codexID, Policy.slackID, Policy.claudeID].contains(id) || (web && source == "Slack")
         let native = [Policy.pagesID, Policy.notesID, Policy.textEditID].contains(id)
         let tracked = composer || native
         guard let editor = focus.editingHost(composer:composer,native:native) else {
@@ -436,11 +567,34 @@ struct FieldReader {
             }
             return .idle("Waiting for an editable field")
         }
+        var signalContainer: AXUIElement?
+        if signal {
+            guard let window = app.child("AXFocusedWindow"),
+                  let owner = editor.child("AXWindow"), CFEqual(window,owner),
+                  let container = SignalComposer.container(editor,window:window) else {
+                return .idle("Signal · focus the message box")
+            }
+            signalContainer = container
+        }
         let count = editor.attr("AXNumberOfCharacters") as? Int
         if let count, count > 250000 { return .idle("Large field · skipped") }
+        let frame = id == Policy.codexID && count != nil ? editor.codexFrame() : nil
         probe?.row.reportedCount = count
-        guard let value = editor.textValue(count:count,composer:composer,native:native,probe:probe) else {
+        if let frame { probe?.recordDirect(frame.value) }
+        guard var value = frame?.value ?? editor.textValue(count:count,composer:composer,native:native,probe:probe) else {
             return unavailable("Field does not expose its text",.noValue)
+        }
+        // Measure activity against the text read. Metadata queries for the
+        // window and its frame can take longer than the activity window.
+        let codexAge = id == Policy.codexID ? (frame?.activityAge ?? activityAge) : nil
+        if signal {
+            guard let stillFocused = app.child("AXFocusedUIElement"), CFEqual(focus,stillFocused) else {
+                return .idle("Signal · focus changed")
+            }
+            guard let clean = SignalComposer.normalized(value,count:editor.attr("AXNumberOfCharacters") as? Int ?? count) else {
+                return unavailable("Signal · waiting for a stable draft",.inconsistentCount)
+            }
+            value = clean
         }
         guard !IsSecureEventInputEnabled() else { return .idle("Secure input · skipped") }
         guard front.isActive || NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
@@ -451,7 +605,10 @@ struct FieldReader {
         if tracked, value.isEmpty, let count, count > 0 { return unavailable("Waiting for the composer",.inconsistentCount) }
         let range: NSRange
         let inferred: Bool
-        if let sel = editor.selectionRange(), sel.location >= 0 && sel.location <= value.utf16.count &&
+        if let frame {
+            inferred = false
+            range = frame.selection
+        } else if let sel = editor.selectionRange(), sel.location >= 0 && sel.location <= value.utf16.count &&
             sel.length >= 0 && sel.length <= value.utf16.count - sel.location {
             inferred = false
             range = NSRange(location:sel.location,length:sel.length)
@@ -462,14 +619,15 @@ struct FieldReader {
             range = NSRange(location:value.utf16.count,length:0)
         } else { return .idle("Field does not expose its caret") }
         probe?.row.fallbackCaret = inferred
-        var snap = Snapshot(value:value,selection:range,inferredCaret:inferred)
+        var snap = Snapshot(value:value,selection:range,inferredCaret:inferred,
+                            signalStartedEmpty:signalBlank && CFEqual(focus,editor))
         guard snap.valid else { return .idle("Waiting for a stable field") }
-        var key = FieldID(pid:pid,field:editor,context:context)
+        var key = FieldID(pid:pid,field:editor,context:context,signalContainer:signalContainer)
         if tracked, let window = editor.child("AXWindow") ?? app.child("AXFocusedWindow") {
             key.composer = ComposerLocation(window:window,role:editor.string("AXRole") ?? role,
                 identifier:editor.string("AXDOMIdentifier") ?? editor.string("AXIdentifier"),bounds:editor.rect)
         }
-        let age = activityAge
+        let age = codexAge ?? activityAge
         if tracked { snap.activityAge = age }
         probe?.row.ageMS = ProbeRow.milliseconds(age)
         return .field(key,source,snap,age < Snapshot.recentActivityWindow)
@@ -483,12 +641,18 @@ final class ComposerObserver {
     private var observer: AXObserver?
     private var key: FieldID?
     private var subscriptions = [String]()
+    private var focusApp: AXUIElement?
     var subscriptionCount: Int { subscriptions.count }
     private var notify: (() -> Void)?
     private var valueAt = Date.distantPast
     private var selectionAt = Date.distantPast
 
     private func changed(_ name: CFString) {
+        if CFEqual(name,kAXFocusedUIElementChangedNotification as CFString) {
+            // A conversation switch is a reason to resample, never an edit.
+            valueAt = .distantPast
+            selectionAt = .distantPast
+        }
         if CFEqual(name,kAXValueChangedNotification as CFString) { valueAt = Date() }
         if CFEqual(name,kAXSelectedTextChangedNotification as CFString) { selectionAt = Date() }
         notify?()
@@ -514,7 +678,17 @@ final class ComposerObserver {
             AXObserverAddNotification(created,target.field,$0 as CFString,
                                       Unmanaged.passUnretained(self).toOpaque()) == .success
         }
-        guard !subscriptions.isEmpty else { return }
+        // A switch between Signal chats doesn't activate a new application.
+        // Ask for a fresh, fully verified read before the next polling tick.
+        // This subscription lives only as long as the verified editor.
+        if Policy.isSignal(target.context), target.signalContainer != nil {
+            let app = AXUIElementCreateApplication(target.pid)
+            if AXObserverAddNotification(created,app,kAXFocusedUIElementChangedNotification as CFString,
+                                         Unmanaged.passUnretained(self).toOpaque()) == .success {
+                focusApp = app
+            }
+        }
+        guard !subscriptions.isEmpty || focusApp != nil else { return }
         notify = onChange
         observer = created
         CFRunLoopAddSource(CFRunLoopGetMain(),AXObserverGetRunLoopSource(created),.commonModes)
@@ -527,7 +701,11 @@ final class ComposerObserver {
             for name in subscriptions {
                 AXObserverRemoveNotification(observer,key.field,name as CFString)
             }
+            if let focusApp {
+                AXObserverRemoveNotification(observer,focusApp,kAXFocusedUIElementChangedNotification as CFString)
+            }
         }
+        focusApp = nil
         subscriptions = []
         observer = nil
         key = nil

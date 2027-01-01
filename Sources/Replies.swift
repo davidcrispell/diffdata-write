@@ -5,6 +5,7 @@ import Foundation
 // The vault ID may differ after matching a draft or CLI history observation.
 final class TurnLink {
     var saved: UUID?
+    var conversation: UUID?
 }
 
 struct StreamMessage {
@@ -83,9 +84,22 @@ struct AgentTurn {
         let link: TurnLink
         var tentative: String?
         var messageID: String?
+        var progress = AssistantTimeline()
+
+        // Keep only public narration associated with this prompt. A tool
+        // boundary disqualifies the preceding text as a final answer.
+        mutating func recordProgress() {
+            if let tentative { progress.observe([tentative]) }
+            tentative = nil
+            messageID = nil
+        }
+
         // Claude Code can append several blocks with the same message ID,
         // then issue an empty stop record. A new message never inherits text.
         mutating func update(_ text: String?, id: String?) {
+            if let id, !id.isEmpty, let messageID, !messageID.isEmpty, id != messageID {
+                recordProgress()
+            }
             defer { messageID = id }
             guard let id, !id.isEmpty, messageID == id, let previous = tentative else {
                 tentative = text
@@ -95,6 +109,10 @@ struct AgentTurn {
             if text.hasPrefix(previous) { tentative = text }
             else if !previous.hasPrefix(text) { tentative = previous + "\n" + text }
         }
+    }
+    var preview: (UUID,String)? {
+        guard let current, let id = current.link.saved, !current.progress.messages.isEmpty else { return nil }
+        return (id,current.progress.messages.joined(separator:"\n\n"))
     }
     private var current: Pending?
     private var turnID: String?
@@ -115,13 +133,26 @@ struct AgentTurn {
         defer { reset() }
         guard let p = current, let text, date >= p.time else { return nil }
         let e = Entry(id:UUID(),source:p.source,method:.response,startedAt:date,updatedAt:date,
-                      fragments:[text],replyTo:p.id)
+                      fragments:[text],replyTo:p.id,progressMessages:p.progress.updates(before:text))
         return e.valid ? StreamMessage(entry:e,link:p.link) : nil
+    }
+
+    // Message text sent to a tool or hidden from the conversation is never
+    // public narration, even when its outer record says "assistant".
+    static func visible(_ message: Object) -> Bool {
+        if let recipient = message["recipient"], !(recipient is NSNull), recipient as? String != "all" { return false }
+        if let channel = message["channel"] as? String, !["commentary","final"].contains(channel) { return false }
+        if let phase = message["phase"] as? String, !["commentary","final_answer"].contains(phase) { return false }
+        let metadata = message["metadata"] as? Object
+        return message["hidden"] as? Bool != true && message["isVisibleInTranscriptOnly"] as? Bool != true &&
+            message["isMeta"] as? Bool != true && message["isSynthetic"] as? Bool != true &&
+            metadata?["is_visually_hidden_from_conversation"] as? Bool != true &&
+            metadata?["is_user_system_message"] as? Bool != true
     }
 
     private static func text(_ content: Any?, type: String) -> String? {
         guard let parts = content as? [Object] else { return nil }
-        let values = parts.compactMap { $0["type"] as? String == type ? $0["text"] as? String : nil }
+        let values = parts.compactMap { $0["type"] as? String == type && visible($0) ? $0["text"] as? String : nil }
         return values.isEmpty ? nil : values.joined(separator:"\n")
     }
 
@@ -148,7 +179,8 @@ struct AgentTurn {
             }
             guard current != nil else { return nil }
             if let id = payload["turn_id"] as? String, let turnID, id != turnID { reset(); return nil }
-            if type == "event_msg", ["turn_aborted","task_aborted","error"].contains(kind) { reset(); return nil }
+            if let id = payload["thread_id"] as? String, let thread, UUID(uuidString:id) != thread { reset(); return nil }
+            if type == "event_msg", ["turn_aborted","task_aborted","turn_failed","error"].contains(kind) { reset(); return nil }
             if (type == "response_item" && ["function_call","custom_tool_call","function_call_output","custom_tool_call_output","local_shell_call"].contains(kind)) ||
                 (type == "event_msg" && ["exec_command_begin","mcp_tool_call_begin","patch_apply_begin"].contains(kind)) {
                 // A progress message preceding tool work is never the legacy final.
@@ -159,17 +191,31 @@ struct AgentTurn {
             let message = type == "response_item" && kind == "message" && payload["role"] as? String == "assistant"
             let complete = type == "event_msg" && (kind == "task_complete" || kind == "turn_complete")
             guard agent || message || complete else { return nil }
-            guard let date = Self.date(row,since:since,now:now) else { reset(); return nil }
-            if complete { return finish(payload["last_agent_message"] as? String ?? current?.tentative,at:date) }
+            guard let date = Self.date(row,since:since,now:now), let start = current?.time, date >= start else { reset(); return nil }
+            guard Self.visible(row), Self.visible(payload) else {
+                if complete { reset() } else { current?.tentative = nil }
+                return nil
+            }
+            if complete {
+                guard payload["phase"] as? String != "commentary", payload["channel"] as? String != "commentary"
+                else { reset(); return nil }
+                return finish(payload["last_agent_message"] as? String ?? current?.tentative,at:date)
+            }
             let phase = payload["phase"] as? String
             let body = agent ? payload["message"] as? String : Self.text(payload["content"],type:"output_text")
             if phase == "final_answer" { return finish(body,at:date) }
+            if phase == "commentary" || (phase == nil && payload["channel"] as? String == "commentary") {
+                if let body { current?.progress.observe([body]) }
+                current?.tentative = nil
+                return nil
+            }
             // An unphased legacy message requires an explicit completion.
             current?.tentative = phase == nil ? body : nil
             return nil
         }
 
-        guard row["isSidechain"] as? Bool != true, !(row["agentId"] is String) else { return nil }
+        guard row["isSidechain"] as? Bool != true, !(row["agentId"] is String),
+              !(row["agentName"] is String) else { return nil }
         let message = row["message"] as? Object
         if (row["isMeta"] as? Bool == true && type != "system") || row["isSynthetic"] as? Bool == true ||
            row["isApiErrorMessage"] as? Bool == true || message?["model"] as? String == "<synthetic>" {
@@ -183,10 +229,10 @@ struct AgentTurn {
         }
         if type == "user" {
             reset()
-            let origin = row["entrypoint"] as? String
-            let desktop = ["claude-desktop","desktop"].contains(origin)
+            let client = row["entrypoint"] as? String
+            let desktop = ["claude-desktop","desktop"].contains(client)
             guard desktop ? policy.claudeDesktop : policy.tools.contains(.claude),
-                  desktop || origin == nil || origin == "cli",
+                  desktop || Tool.directClaudePrompt(row),
                   row["toolUseResult"] == nil,
                   message?["role"] as? String == "user",
                   let date = Self.date(row,since:since,now:now),
@@ -201,9 +247,11 @@ struct AgentTurn {
             thread = session ?? thread
             let e = Entry(id:UUID(),source:desktop ? "Claude" : Tool.claude.rawValue,method:.claude,
                           startedAt:date,updatedAt:date,fragments:[text])
-            return begin(e,requiresHistory:origin == nil)
+            return begin(e,requiresHistory:client == nil)
         }
         guard current != nil else { return nil }
+        if current?.source == Tool.claude.rawValue, let client = row["entrypoint"],
+           !(client is NSNull), client as? String != "cli" { reset(); return nil }
         if let id = row["sessionId"] as? String, let thread, UUID(uuidString:id) != thread { reset(); return nil }
         if type == "system" {
             if row["subtype"] as? String == "turn_duration",
@@ -211,15 +259,20 @@ struct AgentTurn {
             if ["compact_boundary","api_error","turn_aborted"].contains(row["subtype"] as? String) { reset() }
             return nil
         }
-        guard type == "assistant", message?["role"] as? String == "assistant" else { return nil }
-        guard let date = Self.date(row,since:since,now:now) else { reset(); return nil }
-        let stop = message?["stop_reason"] as? String
+        guard type == "assistant", let message, message["role"] as? String == "assistant",
+              Self.visible(row), Self.visible(message) else { return nil }
+        guard let date = Self.date(row,since:since,now:now), let start = current?.time, date >= start else { reset(); return nil }
+        let stop = message["stop_reason"] as? String
+        let text = message["content"] as? String ?? Self.text(blocks,type:"text")
+        let id = message["id"] as? String
         if stop == "tool_use" || blocks?.contains(where:{ $0["type"] as? String == "tool_use" }) == true {
-            current?.tentative = nil
+            // Claude Code may split a single tool-bound message into
+            // thinking, public text and tool_use rows, each marked tool_use.
+            if let text { current?.update(text,id:id) }
+            current?.recordProgress()
             return nil
         }
-        let text = message?["content"] as? String ?? Self.text(blocks,type:"text")
-        current?.update(text,id:message?["id"] as? String)
+        current?.update(text,id:id)
         guard (current?.tentative?.utf8.count ?? 0) <= Guard.maxText else { reset(); return nil }
         if stop == "end_turn" || stop == "stop_sequence" { return finish(current?.tentative,at:date) }
         if stop != nil { reset(); return nil }

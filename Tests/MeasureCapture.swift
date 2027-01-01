@@ -447,10 +447,11 @@ private struct MeasureCapture {
         var policy = Policy()
         policy.tools = []
         policy.vision = false
+        policy.apps[Policy.signalID] = "Signal"
         var r = try model(dir,policy)
         let start = Date().addingTimeInterval(-8*3600)
         let key = FieldID(pid:getpid(),field:AXUIElementCreateApplication(getpid()),context:"day")
-        let sources = [TestSource.pages,.notes,.codex,.slack,.claude]
+        let sources = [TestSource.pages,.notes,.codex,.slack,.claude,.signal]
         var expected = [(String,String)]()
         let samples = 480
         for i in 0..<samples {

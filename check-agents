@@ -1,0 +1,16 @@
+#!/bin/bash
+# Opening the current check never rebuilds or resets permissions.
+set -euo pipefail
+cd "$(dirname "$0")"
+app="$PWD/build/agent-check/DiffData Write Check.app"
+if [[ $# == 1 && "$1" == --update ]]; then
+    Tests/build-agent-check
+elif [[ $# != 0 ]]; then
+    echo 'Usage: ./check-agents [--update]' >&2
+    exit 2
+elif [[ ! -e "$app" ]]; then
+    Tests/build-agent-check
+fi
+[[ -d "$app" && ! -L "$app" ]] || exit 1
+/usr/bin/codesign --verify --deep --strict -R='identifier "org.diffdata.write.agentcheck"' "$app"
+exec /usr/bin/open "$app"
