@@ -53,10 +53,12 @@ func checkBundle() -> Bool {
     return true
 }
 
-// Exercise a real second pass on a synthetic crop, even on healthy systems.
-// This deliberate first-pass error runs only in the offline check.
+// A real engine failure already exercises the CPU fallback. Only force
+// the resampling path when the accurate recognizer is available.
 func checkVisionRetry() -> Bool {
-    let result = LocalVision.read(drawing("Blue kites fly over forty two trees.")) { bitmap, level in
+    let image = drawing("Blue kites fly over forty two trees.")
+    let actual = LocalVision.read(image)
+    let result = actual.retriedAfter != nil ? actual : LocalVision.read(image) { bitmap, level in
         if level == .accurate { throw CocoaError(.fileReadUnknown) }
         return try LocalVision.recognize(bitmap,level:level)
     }

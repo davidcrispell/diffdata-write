@@ -439,6 +439,12 @@ private func event(_ message: String, at time: Date = Date().addingTimeInterval(
     check(r.policy.resolvePage(webURLs:[page],windowURL:otherDoc,focusRole:"AXGroup",hasWebArea:true) == nil,"stale document tab")
     check(r.policy.resolvePage(webURLs:[foreign,page],windowURL:page,focusRole:"AXTextArea",hasWebArea:true) == nil,"foreign frame rejected")
     check(r.policy.resolvePage(webURLs:[],windowURL:page,focusRole:"AXTextField",hasWebArea:false) == nil,"no browser address field")
+    let accountless = URL(string:"https://docs.google.com/document/d/mock/edit")!
+    let wrongTab = URL(string:"https://docs.google.com/document/d/mock/edit?tab=t.1")!
+    check(r.policy.resolvePage(webURLs:[accountless],windowURL:page,focusRole:"AXTextArea",hasWebArea:true) == page,
+          "same Doc through an account selector preserves the explicit tab")
+    check(r.policy.resolvePage(webURLs:[wrongTab],windowURL:page,focusRole:"AXTextArea",hasWebArea:true) == nil,
+          "conflicting tabs fail before sampling")
     check(FieldReader.visibleArea(window:target.frame,web:.zero)?.minY == 96,"zero sized editor iframe")
     check(FieldReader.sameWindow(target.frame,target.frame.offsetBy(dx:3,dy:2)) && !FieldReader.sameWindow(target.frame,target.frame.offsetBy(dx:100,dy:20)),"match window geometry")
     let first = pages(["Study notes","This is a paragraph"])
@@ -1269,6 +1275,16 @@ private func documentInterruptions() {
         return pages([before,fixed])
     }
     check(attempts == 2 && ok.retriedAfter == OCRIssue(.vision,code:9) && ok.failure == nil,"one retry recovers a failed frame")
+    var passes = [LocalVision.Pass]()
+    let engine = LocalVision.read(image) { _,level in
+        passes.append(level)
+        if level == .accurate { throw NSError(domain:"TextRecognition.CRImageReaderError",code:1,
+                                              userInfo:[NSLocalizedDescriptionKey:"privateCanary"]) }
+        return pages([before,fixed])
+    }
+    check(passes == [.accurate,.fastCPU] && engine.page?.lines.count == 2 &&
+          engine.retriedAfter == OCRIssue(.recognition,code:1) && !(engine.retriedAfter?.label.contains("privateCanary") ?? true),
+          "a failed text engine selects the on-device CPU path without retaining descriptions")
     attempts = 0
     let failed = LocalVision.read(image) { _,_ in attempts += 1; throw error }
     check(attempts == 2 && failed.page == nil && failed.failure == OCRIssue(.vision,code:9),"a repeated error is reported after exactly one retry")
@@ -6425,6 +6441,11 @@ private func audioFixture(_ format: AVAudioFormat, frames: Int) throws -> CMSamp
           !SharedReader.docMatches(tab,link:"https://docs.google.com/document/d/Q2/edit?tab=t.other") &&
           !SharedReader.docMatches(tab,link:"https://docs.google.com/document/d/other/edit?tab=t.alpha"),
           "one-shot check verifies document and tab before reading pixels")
+    check(SharedReader.docMatches(tab,link:"https://docs.google.com/document/u/1/d/Q2/edit?tab=t.alpha#heading=h.2") &&
+          !SharedReader.docMatches(tab,link:"https://docs.google.com/document/d/Q2/edit?tab=t.alpha&tab=t.other") &&
+          !SharedReader.docMatches(tab,link:"https://docs.google.com/document/d/Q2/edit?tab") &&
+          !SharedReader.docMatches(tab,link:"https://docs.google.com/document/foo/d/Q2/edit?tab=t.alpha"),
+          "account-specific links still pin one unambiguous editor")
     let base = root.appendingPathComponent("shared")
     let r = Recorder(options:Options(["--show"]),base:base,simulated:true)
     r.appear(); r.simulateAccess(true,screen:true); r.policy = p

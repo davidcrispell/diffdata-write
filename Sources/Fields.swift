@@ -376,6 +376,22 @@ extension Policy {
     static let canvasRoles: Set<String> = ["AXWebArea","AXGroup","AXScrollArea","AXDocument","AXLayoutArea",
         "AXGenericElement","AXFrame","AXHTMLContent","AXCanvas","AXUnknown"]
 
+    // The web area and the window may use different account-selector
+    // paths for the same Doc. Only an exact editor route has a document ID.
+    static func googleEditor(_ url: URL) -> (id: String, tab: String?)? {
+        guard url.scheme == "https", url.host == "docs.google.com",
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+              url.path.range(of: #"^/document/(?:u/\d+/)?d/[A-Za-z0-9_-]+/edit/?$"#,options:.regularExpression) != nil,
+              let components = URLComponents(url:url,resolvingAgainstBaseURL:false) else { return nil }
+        let tabs = (components.queryItems ?? []).filter { $0.name == "tab" }
+        guard tabs.count <= 1 else { return nil }
+        if let item = tabs.first {
+            guard let value = item.value,
+                  value.range(of:#"^[A-Za-z0-9_.-]+$"#,options:.regularExpression) != nil else { return nil }
+        }
+        return (url.deletingLastPathComponent().lastPathComponent,tabs.first?.value)
+    }
+
     func resolvePage(webURLs: [URL], windowURL: URL?, focusRole: String, hasWebArea: Bool) -> URL? {
         let top = webURLs.last
         let trustedWindow = windowURL.flatMap { ["http","https"].contains($0.scheme ?? "") ? $0 : nil }
@@ -384,7 +400,11 @@ extension Policy {
         guard webURLs.allSatisfy({ $0.scheme == "https" && $0.host == candidate.host && $0.port == candidate.port }) else { return nil }
         if let w = trustedWindow, let top {
             guard w.host == top.host, w.scheme == top.scheme, w.port == top.port else { return nil }
-            if source == "Google Docs" && w.path != top.path { return nil }
+            if source == "Google Docs" {
+                guard let a = Self.googleEditor(top), let b = Self.googleEditor(w), a.id == b.id,
+                      a.tab == nil || b.tab == nil || a.tab == b.tab else { return nil }
+                if a.tab == nil && b.tab != nil { return w }
+            }
         }
         guard hasWebArea || (source == "Google Docs" && Self.canvasRoles.contains(focusRole)) else { return nil }
         return candidate
@@ -506,15 +526,17 @@ struct FieldReader {
         return CGRect(x:window.minX,y:window.minY+96,width:window.width,height:window.height-96)
     }
 
-    static func read(_ policy: Policy, canSeeDocs: Bool, prepareElectron: Bool = false, probe: ProbeRead? = nil) -> Reading {
+    static func read(_ policy: Policy, canSeeDocs: Bool, prepareElectron: Bool = false, probe: ProbeRead? = nil,
+                     documentOnly: Bool = false) -> Reading {
         guard AXIsProcessTrusted() else { return .idle("Allow Accessibility for app fields") }
         guard !IsSecureEventInputEnabled() else { return .idle("Secure input · skipped") }
         guard let front = NSWorkspace.shared.frontmostApplication, let id = front.bundleIdentifier else { return .idle("Waiting for a writing app") }
         let web = Policy.browsers.contains(id)
+        if documentOnly && (!web || !policy.needsScreen || !canSeeDocs) { return .idle("Waiting for the Docs browser") }
         guard (web && (policy.docs || policy.slackWeb || !policy.domains.isEmpty)) || (policy.apps[id] != nil && Guard.allowedApp(id)) else { return .idle("Waiting for a selected app") }
         let pid = front.processIdentifier
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.12)
+        AXUIElementSetMessagingTimeout(app, documentOnly ? 0.4 : 0.12)
         // Request the accessibility tree on supported Electron hosts, without changing preferences.
         let signal = Policy.isSignal(id)
         if prepareElectron, signal || [Policy.slackID, Policy.codexID, Policy.claudeID, "com.microsoft.VSCode"].contains(id),
@@ -541,24 +563,29 @@ struct FieldReader {
         var context = id
         var source = signal ? "Signal" : Policy.defaults[id] ?? policy.apps[id] ?? ""
         if web {
-            guard let window = app.child("AXFocusedWindow"),
-                  let (url, area) = focus.webContext(window:window,policy:policy),
+            guard let window = app.child("AXFocusedWindow") else { return .idle("No focused browser window") }
+            guard let (url, area) = focus.webContext(window:window,policy:policy),
                   let name = policy.webSource(url) else { return .idle("Waiting for a selected site") }
+            if documentOnly && name != "Google Docs" { return .idle("Waiting for a Google Docs editor") }
             if let title = window.string("AXTitle"), title.range(of: "(?i)incognito|private browsing|private window|inprivate", options: .regularExpression) != nil {
                 return .idle("Private window · skipped")
             }
             context = (url.host ?? "") + url.path
             source = name
             // Distinguish tabs of one document without adding query data to records.
-            if name == "Google Docs", let tab = URLComponents(url:url,resolvingAgainstBaseURL:false)?
-                .queryItems?.first(where:{ $0.name == "tab" })?.value {
-                context += "?tab=" + tab
+            if name == "Google Docs" {
+                guard let editor = Policy.googleEditor(url) else { return .idle("Couldn’t verify the Docs editor URL") }
+                if let tab = editor.tab { context += "?tab=" + tab }
             }
-            if name == "Google Docs", policy.vision, !canSeeDocs { return .idle("Waiting for the Google Docs check") }
-            if name == "Google Docs", policy.vision, canSeeDocs,
-               Policy.canvasRoles.contains(role) || ["AXTextField", "AXTextArea"].contains(role),
-               let frame = window.rect, let body = visibleArea(window:frame,web:area?.rect),
-               let number = windowID(pid:pid,frame:frame), front.isActive {
+            if name == "Google Docs", policy.vision {
+                guard canSeeDocs else { return .idle("Waiting for the Google Docs check") }
+                guard Policy.canvasRoles.contains(role) || ["AXTextField", "AXTextArea"].contains(role)
+                    else { return .idle("Click inside the Docs editor") }
+                guard let frame = window.rect, let body = visibleArea(window:frame,web:area?.rect)
+                    else { return .idle("Enlarge the Docs window") }
+                guard let number = windowID(pid:pid,frame:frame)
+                    else { return .idle("Couldn’t match the Docs window to the screen") }
+                guard front.isActive else { return .idle("The Docs browser lost focus") }
                 return .document(DocumentTarget(pid:pid,windowID:number,frame:frame,area:body,context:context))
             }
         }

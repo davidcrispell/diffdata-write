@@ -123,6 +123,12 @@ then choose **Check in 12 seconds**. Focus that chat or document and keep it
 in front. The check reports counts only. Leave **Start test** untouched.
 This is separate from the normal recording controls.
 
+If Write cannot verify a Doc, click in the editor and copy the link for the
+current tab again. The check distinguishes an unverified tab, a window that
+cannot be sampled, and a text recognition failure. On a recognition engine
+failure, Write can retry the same image locally with English CPU recognition.
+Short words and early drafts can still be misread.
+
 1. Select **Signal**, **Slack**, **Slack web**, or **Google Docs** in a Write
    project. For live Docs capture, enable OCR. Start or resume the project.
 2. Open **Shared capture…**, choose the source and confirm permission.

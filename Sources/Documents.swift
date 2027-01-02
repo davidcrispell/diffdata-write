@@ -1,4 +1,5 @@
 import AppKit
+import CoreML
 import ScreenCaptureKit
 import Vision
 
@@ -661,7 +662,7 @@ struct DocFrame {
 // Only these categories and numerical error codes can reach a test log.
 // NSError descriptions, nested errors and userInfo can include private data.
 struct OCRIssue: Codable, Equatable {
-    enum Category: String, Codable { case vision, cocoa, pageLimit, cancelled, bitmap, emptyRetry, other }
+    enum Category: String, Codable { case vision, recognition, cocoa, pageLimit, cancelled, bitmap, emptyRetry, other }
     let category: Category
     let code: Int?
     var label: String {
@@ -670,6 +671,7 @@ struct OCRIssue: Codable, Equatable {
         case .cancelled: return "cancelled"
         case .bitmap: return "bitmap conversion"
         case .emptyRetry: return "no readable text on retry"
+        case .recognition: return "Text recognition" + (code.map { " (\($0))" } ?? "")
         default:
             let name = category == .vision ? "Vision" : category == .cocoa ? "Cocoa" : "Unknown error"
             return name + (code.map { " (\($0))" } ?? "")
@@ -686,6 +688,8 @@ struct OCRIssue: Codable, Equatable {
             self.init(.cancelled)
         } else if e.domain == NSCocoaErrorDomain && e.code == CocoaError.fileReadTooLarge.rawValue {
             self.init(.pageLimit)
+        } else if e.domain == "TextRecognition.CRImageReaderError" {
+            self.init(.recognition,code:e.code)
         } else {
             self.init(e.domain == VNErrorDomain ? .vision : e.domain == NSCocoaErrorDomain ? .cocoa : .other,
                       code:e.code)
@@ -801,7 +805,7 @@ enum DocumentImage {
 }
 
 enum LocalVision {
-    enum Pass { case accurate, retry }
+    enum Pass { case accurate, retry, fastCPU }
     // Normalize the same crop once for both passes. Only recognition
     // errors can cause a second pass. No additional image is acquired.
     static func read(_ source: CGImage,
@@ -822,7 +826,8 @@ enum LocalVision {
                 return OCRResult(page:nil,retriedAfter:first,failure:OCRIssue(.bitmap))
             }
             do {
-                var page = try autoreleasepool { try run(image,.retry) }
+                let retry: Pass = first.category == .recognition ? .fastCPU : .retry
+                var page = try autoreleasepool { try run(image,retry) }
                 page.scanlines = rows
                 guard !page.lines.isEmpty else {
                     return OCRResult(page:nil,retriedAfter:first,failure:OCRIssue(.emptyRetry))
@@ -834,12 +839,13 @@ enum LocalVision {
         }
     }
     static func recognize(_ input: CGImage, level: Pass = .accurate) throws -> Page {
-        // Some Vision installations reject the fast recognizer. Retry the
-        // original crop at a different resolution with the accurate model.
-        // Bounds stay normalized and there is no additional screen read.
+        // The accurate image reader can fail even on a clean generated
+        // image. For an engine error, change engines on the same crop.
+        // Other transient errors use accurate OCR again at a new scale.
         let image: CGImage
-        if level == .retry {
-            let factor: CGFloat = max(input.width,input.height) <= 2400 ? 1.5 : 0.85
+        if level != .accurate {
+            let longest = max(input.width,input.height)
+            let factor: CGFloat = level == .fastCPU ? (longest <= 2400 ? 1.2 : 0.9) : (longest <= 2400 ? 1.5 : 0.85)
             let width = max(1,Int(CGFloat(input.width) * factor))
             let height = max(1,Int(CGFloat(input.height) * factor))
             guard let context = CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:0,
@@ -851,8 +857,16 @@ enum LocalVision {
             image = copy
         } else { image = input }
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
+        request.recognitionLevel = level == .fastCPU ? .fast : .accurate
         request.usesLanguageCorrection = false
+        if level == .fastCPU {
+            request.recognitionLanguages = ["en-US"]
+            for (stage,devices) in try request.supportedComputeStageDevices {
+                for device in devices {
+                    if case .cpu = device { request.setComputeDevice(device,for:stage); break }
+                }
+            }
+        }
         request.minimumTextHeight = Float(9.0 / Double(image.height))
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
         let lines = (request.results ?? []).compactMap { obs -> Line? in
@@ -914,14 +928,14 @@ enum LocalVision {
     static func sample(_ target: DocumentTarget, policy: Policy) async throws -> DocFrame? {
         let windows = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true).windows
         guard let window = windows.first(where: { $0.windowID == target.windowID && $0.owningApplication?.processID == target.pid }),
-              !Task.isCancelled, FieldReader.read(policy, canSeeDocs: true).documentTarget == target else { return nil }
+              !Task.isCancelled, FieldReader.read(policy, canSeeDocs:true,documentOnly:true).documentTarget == target else { return nil }
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let scale = min(2.0, 3600.0 / max(target.frame.width, target.frame.height))
         let config = configuration(width:Int(target.frame.width * scale),height:Int(target.frame.height * scale))
         guard config.width > 0, config.height > 0, !Task.isCancelled else { return nil }
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         let now = Date(), activity = FieldReader.activityAge, scroll = FieldReader.scrollAge
-        guard !Task.isCancelled, FieldReader.read(policy, canSeeDocs: true).documentTarget == target,
+        guard !Task.isCancelled, FieldReader.read(policy,canSeeDocs:true,documentOnly:true).documentTarget == target,
               let body = crop(image, target: target) else { return nil }
         return DocFrame(image:body,time:now,activity:activity,scroll:scroll)
     }

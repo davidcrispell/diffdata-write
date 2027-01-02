@@ -317,20 +317,10 @@ extension SharedReader {
         return !wanted.isEmpty && (name == wanted || name == "Messages in " + wanted)
     }
     static func docMatches(_ target: DocumentTarget, link: String) -> Bool {
-        guard let url = URL(string:link), url.scheme == "https", url.host == "docs.google.com",
-              url.user == nil, url.password == nil, url.port == nil,
-              let actual = URL(string:"https://" + target.context), actual.host == url.host else { return false }
-        func document(_ u: URL) -> String? {
-            let parts = u.pathComponents
-            guard parts.count >= 5, parts[1] == "document", parts[parts.count-3] == "d",
-                  parts.last == "edit" else { return nil }
-            return parts[parts.count-2]
-        }
-        func tab(_ u: URL) -> String? {
-            URLComponents(url:u,resolvingAgainstBaseURL:false)?.queryItems?.first { $0.name == "tab" }?.value
-        }
-        return document(url) != nil && document(url) == document(actual) &&
-            (tab(url) == nil || tab(url) == tab(actual))
+        guard let url = URL(string:link), let wanted = Policy.googleEditor(url),
+              let actual = URL(string:"https://" + target.context), let seen = Policy.googleEditor(actual)
+            else { return false }
+        return wanted.id == seen.id && (wanted.tab == nil || wanted.tab == seen.tab)
     }
 
     static func checkView(_ source: SharedSource, expected: String, policy: Policy) async -> String {
@@ -338,11 +328,27 @@ extension SharedReader {
               let bundle = front.bundleIdentifier, source.allows(bundle,policy:policy)
         else { return "The selected app wasn’t in front. Nothing saved." }
         if source == .docs {
-            guard let target = FieldReader.read(policy,canSeeDocs:true).documentTarget,
-                  docMatches(target,link:expected) else { return "Couldn’t verify that Doc and tab. Click inside it and retry." }
+            guard let url = URL(string:expected), Policy.googleEditor(url) != nil else {
+                return "Enter the full Google Docs editor link, including the tab. Nothing saved."
+            }
+            // A cold browser may need more than one AX poll to attach its
+            // focused iframe. Never retry a mismatch or change windows.
+            var reading = FieldReader.read(policy,canSeeDocs:true,documentOnly:true)
+            for _ in 0..<2 {
+                guard case .idle(let reason) = reading, ["No focused field","Waiting for a selected site",
+                    "No focused browser window"].contains(reason) else { break }
+                try? await Task.sleep(for:.milliseconds(220))
+                guard !Task.isCancelled, front.isActive else { return "Check stopped. Nothing saved." }
+                reading = FieldReader.read(policy,canSeeDocs:true,documentOnly:true)
+            }
+            if case .idle(let reason) = reading { return reason + ". Nothing saved." }
+            guard let target = reading.documentTarget, target.pid == front.processIdentifier,
+                  docMatches(target,link:expected) else { return "The Doc or tab didn’t match the link. Nothing saved." }
             guard !Task.isCancelled, let image = try? await LocalVision.sample(target,policy:policy),
-                  !Task.isCancelled, let page = LocalVision.read(image.image).page,
-                  !page.lines.isEmpty else { return "Verified the Doc but couldn’t read text. Nothing saved." }
+                  !Task.isCancelled else { return "Verified the Doc but couldn’t sample its window. Nothing saved." }
+            let result = LocalVision.read(image.image)
+            if let issue = result.failure { return "Verified the Doc. OCR failed · " + issue.label + ". Nothing saved." }
+            guard let page = result.page, !page.lines.isEmpty else { return "Verified the Doc but no readable text was visible. Nothing saved." }
             return "Verified the Doc. OCR read \(page.lines.count) lines and \(page.string.count) characters. Nothing saved."
         }
         guard let frame = read(source,policy:policy,pid:front.processIdentifier,expected:nil,onlyTitle:expected) else {
