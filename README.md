@@ -1,5 +1,10 @@
 # DiffData Write for macOS
 
+> [!IMPORTANT]
+> **The GUI will need substantial changes before final distribution.**
+> This build is for testing recording and transcription. The setup, permissions
+> and review screens are still in development.
+
 Capture selected writing, coding sessions and call transcripts locally. Review the records
 before exporting them.
 
@@ -14,7 +19,7 @@ and does not retrieve revision history.
 
 [Download DiffData Write 0.6.45 (Build 58) for Mac](https://github.com/davidcrispell/diffdata-write/releases/download/v0.6.45/DiffData-Write-0.6.45-macOS-arm64.zip)
 
-The prebuilt ZIP is about 149 MB. It includes the app, English Whisper and the
+The prebuilt ZIP is about 150 MB. It includes the app, English Whisper and the
 speaker model. You can install offline without Xcode or developer tools.
 
 1. If Write is running, choose **Pause and Quit** from the menu bar.
