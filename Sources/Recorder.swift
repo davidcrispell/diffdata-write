@@ -634,7 +634,11 @@ final class Recorder: ObservableObject {
                         if self.pendingAccess.isEmpty {
                             var found = [CallKey](), ambiguous = false
                             var active = [pid_t:CallReader]()
-                            for client in CallApp.automatic where enabled.contains(client) {
+                            // ScreenCaptureKit mixes all tabs. Scan each process once
+                            // so concurrent Meet and Teams calls are ambiguous.
+                            for client in CallApp.primary {
+                                let choices = enabled.filter { $0.application == client }
+                                guard !choices.isEmpty else { continue }
                                 for process in client.running {
                                     let pid = process.processIdentifier
                                     let reader = readers[pid] ?? CallReader(client,pid:pid)
@@ -643,7 +647,9 @@ final class Recorder: ObservableObject {
                                     guard !Task.isCancelled else { return }
                                     switch observation {
                                     case .joined(let state):
-                                        found.append(CallKey(app:client,pid:pid,call:state.call))
+                                        if let choice = choices.first(where:{ $0.accepts(call:state.call) }) {
+                                            found.append(CallKey(app:choice,pid:pid,call:state.call))
+                                        }
                                     case .multiple: ambiguous = true
                                     case .none: break
                                     }
@@ -669,7 +675,7 @@ final class Recorder: ObservableObject {
     func detectCalls(_ found: [CallKey], ambiguous: Bool = false, readers: [pid_t:CallReader] = [:]) {
         let approved = enabledCalls
         guard !approved.isEmpty, canTranscribe, !showingAudioSetup, pendingAccess.isEmpty,
-              found.allSatisfy({ approved.contains($0.app) && $0.pid > 0 }) else {
+              found.allSatisfy({ approved.contains($0.app) && $0.app.accepts(call:$0.call) && $0.pid > 0 }) else {
             callTrigger.resetCandidate()
             return
         }
@@ -677,14 +683,14 @@ final class Recorder: ObservableObject {
         let message: String
         if ambiguous || found.count > 1 {
             message = "Multiple calls detected. Automatic transcription is waiting."
-        } else if let first = found.first, callTrigger.skipped.contains(first) {
+        } else if let first = found.first, callTrigger.skipped.contains(first.suppressionKey) {
             message = "Automatic transcription is off for this call."
         } else {
             message = found.isEmpty ? "Watching for joined calls" : "Checking call controls…"
         }
         if callStatus != message { callStatus = message }
         if let start {
-            // Keep the exact page we just verified, even if Chrome changes tabs during setup.
+            // Keep the exact page we just verified, even if the browser changes tabs during setup.
             beginAudio(.meet,client:start.app,detected:start,reader:readers[start.pid])
         }
     }
@@ -696,7 +702,7 @@ final class Recorder: ObservableObject {
     }
     func startAudio(_ mode: AudioMode, consent: Bool, client: CallApp = .safari) {
         guard canTranscribe, consent else { return }
-        beginAudio(mode,client:client,detected:nil)
+        beginAudio(mode,client:mode == .meet ? client : client.application,detected:nil)
     }
     private func beginAudio(_ mode: AudioMode, client: CallApp, detected: CallKey?, reader: CallReader? = nil) {
         guard canTranscribe, let projectID = project?.id else { return }
@@ -753,7 +759,7 @@ final class Recorder: ObservableObject {
         if policy.collectReplies { names.append("Agent replies") }
         if policy.manualAudio == true {
             names.append(policy.callApps.isEmpty ? "Manual transcripts" :
-                         "Auto calls in " + policy.callApps.map(\.name).sorted().joined(separator:", "))
+                         "Auto calls · " + policy.callApps.map(\.callName).sorted().joined(separator:", "))
         }
         return names.joined(separator: ", ")
     }

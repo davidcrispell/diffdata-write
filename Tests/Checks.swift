@@ -6100,7 +6100,41 @@ private func audioFixture(_ format: AVAudioFormat, frames: Int) throws -> CMSamp
     return result
 }
 
+@MainActor private func microphoneLabelChecks() throws {
+    step("Browser call mic labels, standalone dictation and older transcript records")
+    let now = Date()
+    func record(_ mode: AudioMode, _ client: CallApp) -> Entry? {
+        let session = AudioSession(mode,client:client)
+        let joined = MeetState(call:client.teamsWeb ? "teams:123456789012" : "/abc-defg-hij",unmuted:true)
+        var saved: Entry?, preview: String?
+        session.store = { saved = $0; return true }
+        session.preview = { if let text = $0 { preview = text } }
+        session.simulatedDecoder = { _,done in done(.success("Sample.")) }
+        session.simulate(at:now,meeting:mode == .meet ? joined : nil)
+        session.receive(AudioBlock(track:.microphone,time:now,samples:[Float](repeating:0.1,count:8000)))
+        if mode == .meet { session.confirmMeet(joined,at:now.addingTimeInterval(0.5)) }
+        session.finish()
+        check(preview == (saved?.audio?.displayLabel ?? "") + " · Sample.","mic preview uses the review label")
+        return saved
+    }
+    let voice = record(.voice,.teamsChrome)
+    check(voice?.audio?.application == nil && voice?.audio?.provider == nil && voice?.audio?.displayLabel == "Microphone",
+          "Mic only cannot inherit the last selected call service or browser")
+    for client in CallApp.automatic {
+        guard var entry = record(.meet,client) else { check(false,"missing call mic segment"); continue }
+        let source = client.teamsWeb ? "Teams · Microphone" : "Microphone"
+        check(entry.valid && entry.source == source && entry.audio?.application == client.application &&
+              entry.audio?.displayLabel == client.callName + " · Microphone",
+              "show \(client.callName) while preserving the mic source")
+        entry.audio?.application = nil
+        let old = try JSONDecoder().decode(Entry.self,from:JSONEncoder().encode(entry))
+        check(old.valid && old.audio?.displayLabel == source && WritingRecord.group([old],excluding:[old.id]).isEmpty,
+              "older mic entries remain valid and respect exclusions without guessing a browser")
+    }
+}
+
 @MainActor private func speechChecks(_ root: URL) async throws {
+    try microphoneLabelChecks()
     step("Safari and microphone PCM, segmentation, WAV and Meet boundaries")
     let converter = SpeechPCM()
     for format in [AVAudioFormat(standardFormatWithSampleRate:16_000,channels:1)!,
@@ -6321,6 +6355,8 @@ private func audioFixture(_ format: AVAudioFormat, frames: Int) throws -> CMSamp
 // using whisper.cpp's public sample. No microphone, screen or project access.
 private final class CallFixture: NSObject, CallNode {
     var role: String, label: String, address: String?
+    var identifier: String?
+    var selectedTab: Bool?
     var children: [CallFixture]
     var enabled = true, hidden = false
     init(_ role: String, _ label: String = "", url: String? = nil, children: [CallFixture] = []) {
@@ -6331,36 +6367,238 @@ private final class CallFixture: NSObject, CallNode {
         case "AXChildren": return children as NSArray
         case "AXEnabled": return enabled as NSNumber
         case "AXHidden": return hidden as NSNumber
+        case "AXValue": return selectedTab.map { $0 as NSNumber }
         default: return nil
         }
     }
     func string(_ name: String) -> String? {
-        name == "AXRole" ? role : name == "AXDescription" ? label : nil
+        if name == "AXDOMIdentifier" { return identifier }
+        if name == "AXSubrole", selectedTab != nil { return "AXTabButton" }
+        return name == "AXRole" ? role : name == "AXDescription" ? label : nil
     }
     func url(_ key: String) -> URL? { address.flatMap(URL.init(string:)) }
 }
 
-@MainActor private func chromeTabSwitchChecks() {
-    step("Chrome tab switches, background mute state and exact room continuity")
-    let path = "/abc-defg-hij", url = "https://meet.google.com" + path
-    let open = MeetState(call:path,unmuted:true), muted = MeetState(call:path,unmuted:false)
-    let leave = CallFixture("AXButton","Leave call")
-    let mic = CallFixture("AXButton","Turn off microphone")
+@MainActor private func safariStartPageChecks() {
+    step("Safari switches to the Start Page and a loading document without a web area")
+    let address = "https://teams.microsoft.com/meet/123456789012"
+    let mic = CallFixture("AXButton","Mute mic"), leave = CallFixture("AXButton","Leave")
+    let page = CallFixture("AXWebArea",url:address,children:[mic,leave])
+    let callTab = CallFixture("AXRadioButton"), blankTab = CallFixture("AXRadioButton")
+    callTab.selectedTab = true; blankTab.selectedTab = false
+    let bar = CallFixture("AXOpaqueProviderGroup",children:[callTab,blankTab])
+    let window = CallFixture("AXWindow",children:[bar,page])
+    var reader = CallWindows<CallFixture>(.safari)
+    guard let joined = reader.scan([window]).single else { check(false,"establish a Safari call"); return }
+    func follow() -> CallScan { reader.scan([window],following:joined.call) }
+    window.children = [bar]
+    check(follow() == .none,"loss of a web area alone does not prove a switch")
+    callTab.selectedTab = false; blankTab.selectedTab = true
+    check(follow() == .joined(joined),"a verified switch to the Safari Start Page keeps the same call")
+    mic.label = "Unmute mic"
+    check(follow().single?.unmuted == false,"Start Page follows the mic action on the original page")
+    bar.children = [blankTab]
+    check(follow() == .none,"a missing original tab cannot be replaced by another tab at the same index")
+    window.address = "https://example.org/"
+    check(follow() == .none,"an unrelated document cannot authorize a closed tab with stale buttons")
+    bar.children = [callTab,blankTab]
+    check(follow().single?.unmuted == false,"a new document can precede its loaded web area")
+    page.children = []
+    check(follow() == .none,"detached button objects cannot prove the call is still active")
+    page.children = [mic,leave]
+    window.address = address
+    window.children = [CallFixture("AXWebArea",url:address,children:[mic,leave])]
+    check(follow().single == nil,"a different page with the same invite cannot take over")
+}
+
+@MainActor private func chromeTeamsMeetNowChecks() {
+    step("Chrome personal Teams Meet now, from the lobby through a background tab switch")
+    let url = "https://teams.live.com/v2/meet/meet-now"
+    let mic = CallFixture("AXButton","Mute mic"), leave = CallFixture("AXButton","Leave")
+    let page = CallFixture("AXWebArea",url:url,children:[mic,CallFixture("AXButton","Join now")])
+    let window = CallFixture("AXWindow",url:url,children:[page])
+    var reader = CallWindows<CallFixture>(.chrome)
+    mic.identifier = "microphone-button"
+    check(reader.scan([window]) == .none,"the Meet now lobby has no hang-up button")
+    page.children = [mic,leave]
+    check(reader.scan([window]) == .none,"the Leave label alone cannot confirm a Meet now call")
+    leave.identifier = "hangup-button"
+    mic.identifier = nil
+    check(reader.scan([window]) == .none,"the local microphone identifier is also required")
+    mic.identifier = "microphone-button"
+    let observed = reader.scan([window])
+    guard let joined = observed.single(for:.teamsChrome) else { check(false,"recognize Chrome Meet now"); return }
+    check(joined.unmuted && observed.single(for:.chrome) == nil,"only the Teams choice can start this call")
+    var trigger = CallTrigger()
+    let key = CallKey(app:.teamsChrome,pid:101,call:joined.call)
+    check(trigger.consider([key],ambiguous:false) == nil,"wait for confirmation")
+    page.address = url + "/?p=private"
+    let next = reader.scan([window]).single(for:.teamsChrome)
+    check(next == joined && trigger.consider([key],ambiguous:false) == key,
+          "the second scan confirms the same page and buttons without keeping query parameters")
+    window.address = "https://example.org/"
+    window.children = [CallFixture("AXWebArea",url:window.address)]
+    mic.label = "Unmute mic"
+    check(reader.scan([window],following:joined.call) == .joined(MeetState(call:joined.call,unmuted:false)),
+          "read the current mute state on the original Meet now page")
+    page.children = [mic]
+    check(reader.scan([window],following:joined.call) == .none,"leaving Meet now in the background ends detection")
+    page.children = [mic,leave]
+    window.children = [page]
+    for address in [url + "/chat","https://teams.live.com/v2/chat","http://teams.live.com/v2/meet/meet-now",
+                    "https://teams.live.com.example.org/v2/meet/meet-now","https://teams.microsoft.com/v2/meet/meet-now"] {
+        window.address = address
+        page.address = address
+        check(reader.scan([window]) == .none,"require the exact personal Teams Meet now route even with both controls")
+    }
+}
+
+@MainActor private func teamsWindowChecks() {
+    step("Teams room identity, live English controls, service isolation and browser tab changes")
+    let host = "https://teams.microsoft.com"
+    let meeting = "/meet/123456789012"
+    let url = host + meeting + "?p=private"
+    let thread = "/l/meetup-join/19%3Ameeting_Example%40thread.v2/0"
+    let coords = Data(#"{"meetingCode":"123456789012","passcode":"private"}"#.utf8).base64EncodedString()
+    let guest = host + "/light-meetings/launch?coords=" + coords
+    check(Set(CallApp.playback.map(\.bundleID)).count == CallApp.playback.count,
+          "the playback menu offers each physical application only once")
+    for choice in [CallApp.teamsChrome, .teamsSafari] {
+        let browser = choice.application
+        check(choice.bundleID == browser.bundleID && choice.track == browser.track && choice.callName != browser.callName,
+              "separate Teams choice uses the same browser and audio route")
+        var reader = CallWindows<CallFixture>(browser)
+        let leave = CallFixture("AXButton","Leave (⌘⇧H)")
+        let mic = CallFixture("AXToggleButton","Mute mic (Command+Shift+M)")
+        let toolbar = CallFixture("AXToolbar",children:[mic,CallFixture("AXButton","Join now")])
+        let page = CallFixture("AXWebArea",url:url,children:[toolbar])
+        let window = CallFixture("AXWindow",url:browser == .safari ? url : nil,children:[page])
+        func navigate(_ address: String) {
+            page.address = address
+            window.address = browser == .safari ? address : nil
+        }
+        check(reader.scan([window]) == .none,"a Teams lobby cannot start capture")
+        toolbar.children = [leave,mic]
+        let observation = reader.scan([window])
+        guard let joined = observation.single(for:choice) else { check(false,"joined Teams page"); continue }
+        check(joined.unmuted && !joined.call.contains("private") && observation.single(for:browser) == nil,
+              "Meet permission cannot authorize Teams or reuse its key")
+        for address in [host + "/v2/?meetingjoin=true#" + meeting + "?p=changed",guest,url] {
+            navigate(address)
+            check(reader.scan([window]) == .joined(joined),"guest and v2 routes identify the same call without credentials")
+        }
+        for address in [host + thread + "?context=private",host + "/v2/?meetingjoin=true#" + thread,
+                        "https://teams.cloud.microsoft" + meeting,"https://teams.live.com" + meeting] {
+            navigate(address)
+            let other = reader.scan([window]).single(for:choice)
+            check(other?.unmuted == true && other?.call != joined.call,"distinct Teams rooms and hosts stay separate")
+        }
+        for address in ["http://teams.microsoft.com" + meeting,"https://teams.microsoft.com.fake" + meeting,
+                        "https://user@teams.microsoft.com" + meeting,host + ":8443" + meeting,
+                        host + "/v2/#/chat/123456789012",host + "/l/message/123456789012",host + "/meet/",
+                        host + meeting + "/chat",host + "/light-meetings/launch?coords=invalid",
+                        host + "/dl/launcher/launcher.html?url=" + meeting,"https://meet.google.com/abc-defg-hij"] {
+            navigate(address)
+            check(reader.scan([window]) == .none,"lookalikes, chat, redirects and Meet with Teams controls fail closed")
+        }
+        navigate(url)
+        window.address = host + "/meet/234567890123"
+        check(reader.scan([window]) == .none,"mismatched Teams document and page")
+        navigate(url)
+        mic.label = "Mute everyone"
+        check(reader.scan([window]) == .none,"a participant control is not a mic")
+        mic.label = "Mute (Guest)"
+        check(reader.scan([window]) == .none,"parenthesized participant names are not shortcut hints")
+        mic.label = "Unmute (⌘⇧M)"
+        leave.label = "Hang up"
+        let muted = MeetState(call:joined.call,unmuted:false)
+        check(reader.scan([window]) == .joined(muted),"Unmute means the mic is off")
+        let participant = CallFixture("AXButton","Mute")
+        toolbar.children = [leave,participant,mic]
+        check(reader.scan([window]) == .none,"ambiguous mic labels cannot authorize recording")
+        mic.identifier = "microphone-button"
+        check(reader.scan([window]) == .joined(muted),"identified local mic takes precedence over another Mute button")
+        participant.identifier = "participant-mute"
+        mic.identifier = nil
+        check(reader.scan([window]) == .joined(muted),"ignore identified participant controls")
+        toolbar.children = [leave]
+        check(reader.scan([window]) == .none,"a detached mic cannot authorize a Teams call")
+        toolbar.children = [leave,mic]
+        toolbar.hidden = true
+        check(reader.scan([window]) == .none,"a hidden Teams toolbar cannot authorize audio")
+        toolbar.hidden = false
+        leave.enabled = false
+        check(reader.scan([window]) == .none,"disabled leave control")
+        leave.enabled = true
+        page.children = [CallFixture("AXWebArea",url:url,children:[toolbar])]
+        check(reader.scan([window]) == .none,"embedded Teams controls cannot authorize a join")
+        page.children = [toolbar]
+        navigate(host + "/v2/")
+        check(reader.scan([window]) == .none,"signed-in shell needs Teams control identifiers")
+        mic.identifier = "microphone-button"
+        check(reader.scan([window]) == .none,"both control identifiers are required")
+        leave.identifier = "hangup-button"
+        guard let full = reader.scan([window]).single(for:choice) else { check(false,"signed-in Teams call"); continue }
+        check(!full.unmuted && full.call != joined.call,"signed-in call pinned to its live controls")
+        window.address = "https://example.org/"
+        window.children = [CallFixture("AXWebArea",url:window.address)]
+        check(reader.scan([window],following:full.call) == .joined(full),"follow a verified signed-in Teams tab")
+        let newLeave = CallFixture("AXButton","Leave")
+        newLeave.identifier = leave.identifier
+        toolbar.children = [newLeave,mic]
+        check(reader.scan([window],following:full.call) == .none,"a different background hang-up control loses the signed-in call")
+        window.children = [page]; window.address = page.address
+        guard let rebuilt = reader.scan([window]).single else { check(false,"rebuilt toolbar"); continue }
+        check(rebuilt.call != full.call,"a new call in the same Teams shell cannot inherit audio")
+        var trigger = CallTrigger()
+        trigger.ignore(CallKey(app:choice,pid:123,call:full.call))
+        let key = CallKey(app:choice,pid:123,call:rebuilt.call)
+        check(trigger.consider([key],ambiguous:false) == nil && trigger.consider([key],ambiguous:false) == nil,
+              "a toolbar rebuild cannot undo Finish on the signed-in page")
+        navigate(url)
+        let meet = CallFixture("AXWindow",children:[CallFixture("AXWebArea",url:"https://meet.google.com/abc-defg-hij",
+            children:[CallFixture("AXButton","Turn on microphone"),CallFixture("AXButton","Leave call")])])
+        check(reader.scan([meet]).single(for:choice) == nil,"manual Teams selection rejects Meet")
+        check(reader.scan([meet,window]) == .multiple,"mixed Teams and Meet calls share one browser audio stream")
+        check(reader.scan([window]) == .joined(muted),"reverify the selected Teams tab")
+        window.address = "https://example.org/"
+        window.children = [CallFixture("AXWebArea",url:window.address)]
+        mic.label = "Mute"
+        check(reader.scan([window],following:joined.call) == .joined(joined),
+              "\(browser.name) follows the verified Teams page and its current mute control")
+        toolbar.children = [mic]
+        check(reader.scan([window],following:joined.call) == .none,"leaving while in the background drops the call")
+    }
+}
+
+@MainActor private func browserTabSwitchChecks(_ choice: CallApp) {
+    step("\(choice.callName) tab switch, background mute state and exact room continuity")
+    let url = choice.teamsWeb ? "https://teams.microsoft.com/meet/123456789012" : "https://meet.google.com/abc-defg-hij"
+    let secondURL = choice.teamsWeb ? "https://teams.microsoft.com/meet/234567890123" : "https://meet.google.com/def-ghij-klm"
+    let leave = CallFixture("AXButton",choice.teamsWeb ? "Leave" : "Leave call")
+    let mic = CallFixture("AXButton",choice.teamsWeb ? "Mute mic" : "Turn off microphone")
     let page = CallFixture("AXWebArea",url:url,children:[mic,leave])
     let other = CallFixture("AXWebArea",url:"https://example.org/",children:[
-        CallFixture("AXButton","Turn off microphone"),CallFixture("AXButton","Leave call")])
-    let window = CallFixture("AXWindow",children:[page])
-    var reader = CallWindows<CallFixture>(.chrome)
+        CallFixture("AXButton",mic.label),CallFixture("AXButton",leave.label)])
+    let window = CallFixture("AXWindow",url:choice.application == .safari ? url : nil,children:[page])
+    var reader = CallWindows<CallFixture>(choice.application)
+    guard let open = reader.scan([window]).single(for:choice), open.unmuted else {
+        check(false,"verify the foreground call before following a tab"); return
+    }
+    let path = open.call, muted = MeetState(call:open.call,unmuted:false)
     func follow() -> CallScan { reader.scan([window],following:path) }
-    check(reader.scan([window]) == .joined(open),"verify foreground before following a Chrome tab")
-    window.children = [other]
+    func select(_ tab: CallFixture) {
+        window.children = [tab]
+        window.address = choice.application == .safari ? tab.address : nil
+    }
+    select(other)
     check(reader.scan([window]) == .none && follow() == .none,"a background page alone cannot start a session")
-    window.children = [page]
-    check(reader.scan([window]) == .joined(open),"foreground re-establishes the exact Meet page")
-    window.children = [other]
-    check(follow() == .joined(open),"the reader survives a different active tab even without AXDocument")
+    select(page)
+    check(reader.scan([window]) == .joined(open),"foreground re-establishes the exact meeting page")
+    select(other)
+    check(follow() == .joined(open),"follow a background page while another site is selected")
     window.address = other.address
-    let replacement = CallFixture("AXButton","Turn on microphone")
+    let replacement = CallFixture("AXButton",choice.teamsWeb ? "Unmute mic" : "Turn on microphone")
     page.children = [leave,replacement]
     check(follow() == .joined(muted),"read the rebuilt mute control, ignoring buttons from the active site")
     page.children = [replacement]
@@ -6370,52 +6608,60 @@ private final class CallFixture: NSObject, CallNode {
     replacement.enabled = false
     check(follow() == .none,"disabled background controls cannot authorize audio")
     replacement.enabled = true
-    page.address = "https://meet.google.com/xyz-wxyz-xyz"
-    check(follow() == .none,"reject a different room behind the selected Chrome tab")
-    page.address = url
+    replacement.hidden = true
+    check(follow() == .none,"hidden background controls cannot authorize audio")
+    replacement.hidden = false
     page.hidden = true
     check(follow() == .none,"an explicitly hidden page with stale controls is insufficient")
     page.hidden = false
     page.children = [mic,leave]
-    let otherMeet = CallFixture("AXWindow",children:[CallFixture("AXWebArea",
-        url:"https://meet.google.com/def-ghij-klm",children:[mic,leave])])
-    check(reader.scan([window,otherMeet],following:path) == .multiple,"a second call cannot take over")
+    check(follow() == .joined(open),"recheck the restored page before testing navigation")
+    page.address = secondURL
+    check(follow() == .none,"navigation to a different background room invalidates the original call")
+    page.address = url
+    select(page)
+    check(reader.scan([window]) == .joined(open),"reverify the original meeting in front")
+    select(other)
+    let second = CallFixture("AXWindow",url:secondURL,children:[CallFixture("AXWebArea",url:secondURL,
+        children:[CallFixture("AXButton",mic.label),CallFixture("AXButton",leave.label)])])
+    check(reader.scan([window,second],following:path) == .multiple,"a second call cannot take over")
     check(reader.scan([],following:path) == .none && follow() == .none,"closing the tracked window clears its anchor")
-    window.children = [page]; window.address = url
-    var safari = CallWindows<CallFixture>(.safari)
-    check(safari.scan([window]) == .joined(open),"verify Safari in the foreground")
-    window.children = [other]; window.address = other.address
-    check(safari.scan([window],following:path) == .none,"Chrome fallback never applies to Safari")
 
-    // Replay the tab switch for longer than the gap reported on Build 55.
-    window.children = [page]; window.address = url
-    let key = CallKey(app:.chrome,pid:101,call:path)
+    select(page)
+    let key = CallKey(app:choice,pid:101,call:path)
     var trigger = CallTrigger()
     let idleDelay = trigger.pollDelay
     check(trigger.consider([key],ambiguous:false) == nil && trigger.pollDelay < idleDelay &&
           trigger.consider([key],ambiguous:false) == key,"confirm a join promptly and still require two matching observations")
-    let session = AudioSession(.meet,client:.chrome,detected:key)
+    let session = AudioSession(.meet,client:choice,detected:key)
     let now = Date()
-    session.simulate(at:now,meeting:reader.scan([window]).single)
+    session.simulate(at:now,meeting:reader.scan([window]).single(for:choice))
     var clips = [SpeechClip]()
     session.simulatedDecoder = { clip,done in clips.append(clip); done(.success("Speech.")) }
-    let samples = [Float](repeating:0.1,count:4800)
-    for i in 0..<44 {
-        if i == 1 { window.children = [other]; window.address = other.address }
-        if i == 43 { window.children = [page]; window.address = url }
+    // Distinct samples per poll catch missing or duplicated speech in the middle.
+    let blocks = (0..<44).map { [Float](repeating:Float($0 + 1)/100,count:4800) }
+    for (i,samples) in blocks.enumerated() {
+        if i == 1 { select(other) }
+        if choice.teamsWeb && i == 20 { mic.label = "Unmute mic" }
+        if choice.teamsWeb && i == 26 { mic.label = "Mute mic" }
+        if i == 43 { select(page) }
         let time = now.addingTimeInterval(Double(i)*0.3)
         session.receive(AudioBlock(track:.microphone,time:time,samples:samples))
-        session.receive(AudioBlock(track:.application,time:time,samples:samples))
-        session.confirmMeet(follow().single,at:time.addingTimeInterval(0.3))
+        session.receive(AudioBlock(track:choice.track,time:time,samples:samples))
+        session.confirmMeet(follow().single(for:choice),at:now.addingTimeInterval(Double(i+1)*0.3))
     }
     session.finish()
-    check(clips.count == 2 && Set(clips.map(\.track)) == [.microphone,.application] &&
-          clips.allSatisfy { $0.samples.count == 44 * samples.count },
-          "a 12.6-second verified tab switch has no missing blocks on either track")
+    let expectedMic = blocks.indices.filter { !choice.teamsWeb || !(20...26).contains($0) }.flatMap { blocks[$0] }
+    check(clips.filter { $0.track == choice.track }.flatMap(\.samples) == blocks.flatMap { $0 } &&
+          clips.filter { $0.track == .microphone }.flatMap(\.samples) == expectedMic,
+          "\(choice.callName) keeps 12.6 seconds of verified background speech and the return, excluding mic across mute")
 }
 
 @MainActor private func automaticCallChecks(_ root: URL) async throws {
-    chromeTabSwitchChecks()
+    teamsWindowChecks()
+    chromeTeamsMeetNowChecks()
+    safariStartPageChecks()
+    for choice in CallApp.automatic { browserTabSwitchChecks(choice) }
     step("Joined windows in Chrome and Safari, automatic calls, mute, interruptions and speaker groups")
     let path = "/abc-defg-hij", url = "https://meet.google.com" + path + "?authuser=1"
     let open = MeetState(call:path,unmuted:true), muted = MeetState(call:path,unmuted:false)
@@ -6468,9 +6714,9 @@ private final class CallFixture: NSObject, CallNode {
     r.policy = Options(["--prompts-only"]).policy
     r.policy.tools = []; r.policy.manualAudio = true
     check(r.policy.callApps.isEmpty && r.mayStart,"manual audio alone never opts into call detection")
-    r.selectCallApp(.zoom,on:true)
-    check(r.policy.callApps.isEmpty,"only Google Meet in Chrome and Safari can auto-start")
-    r.policy.automaticCalls = [.zoom,.brave,.chrome]
+    r.selectCallApp(.zoom,on:true); r.selectCallApp(.teams,on:true)
+    check(r.policy.callApps.isEmpty,"native Teams and Zoom remain manual only")
+    r.policy.automaticCalls = [.zoom,.teams,.brave,.chrome]
     check(r.policy.callApps == [.chrome],"legacy experimental choices cannot trigger audio")
     r.selectCallApp(.chrome,on:true); r.selectCallApp(.safari,on:true)
     check(r.missingAccess == [.accessibility,.screen] &&
@@ -6488,7 +6734,8 @@ private final class CallFixture: NSObject, CallNode {
     let safari = CallKey(app:.safari,pid:102,call:path)
     let other = CallKey(app:.zoom,pid:103,call:"other")
     func poll(_ keys: [CallKey]) { r.detectCalls(keys); r.detectCalls(keys) }
-    poll([other]); poll([chrome,safari])
+    let teamsChrome = CallKey(app:.teamsChrome,pid:chrome.pid,call:"teams:123456789012")
+    poll([other]); poll([teamsChrome]); poll([chrome,safari])
     r.detectCalls([chrome]); r.detectCalls([chrome],ambiguous:true); r.detectCalls([chrome])
     check(r.audio == nil,"ignore unselected apps, ambiguous observations and a single match")
     r.detectCalls([chrome])
@@ -6551,7 +6798,59 @@ private final class CallFixture: NSObject, CallNode {
     r.selectCallApp(.chrome,on:false); r.selectCallApp(.safari,on:false); r.confirmSetup()
     poll([safari]); poll([chrome])
     check(r.live && r.audio == nil && r.callStatus == nil,"clearing automatic clients keeps manual-only setup")
+
+    step("Independent Teams web choices, manual consent, call mute and local project restore")
+    let teamsSafari = CallKey(app:.teamsSafari,pid:safari.pid,call:teamsChrome.call)
+    let teamsMuted = MeetState(call:teamsChrome.call,unmuted:false)
+    let teamsOpen = MeetState(call:teamsChrome.call,unmuted:true)
+    for key in [teamsChrome,teamsSafari] {
+        r.startAudio(.meet,consent:false,client:key.app)
+        check(r.audio == nil,"manual Teams transcription needs consent")
+        r.startAudio(.meet,consent:true,client:key.app)
+        check(r.audio?.client == key.app && r.audio?.automatic == false && r.policy.callApps.isEmpty,
+              "manual Teams in either browser leaves automatic choices unchanged")
+        r.finishAudio()
+    }
+    r.configure()
+    r.selectCallApp(.teamsChrome,on:true)
+    check(r.policy.callApps == [.teamsChrome] && r.accessChecklist == [.accessibility,.screen,.microphone],
+          "Teams alone requires call access without enabling Meet or another browser")
+    let proposal = try SetupFile.parse(SetupFile.data(name:"Teams setup",policy:r.policy))
+    check(proposal.offered.callApps.isEmpty,"Teams automatic choices stay out of shared setups")
+    r.confirmSetup()
+    poll([chrome]); poll([teamsSafari])
+    check(r.audio == nil,"Teams in Chrome cannot start Meet in Chrome or Teams in Safari")
+    r.configure()
+    r.selectCallApp(.teamsSafari,on:true); r.selectCallApp(.chrome,on:true)
+    r.confirmSetup()
+    poll([teamsChrome,chrome])
+    check(r.audio == nil,"two providers in one browser are ambiguous")
+    for key in [teamsChrome,teamsSafari] {
+        poll([key])
+        guard let session = r.audio else { check(false,"Teams call should start"); continue }
+        check(session.automatic && session.callKey == key && session.title.contains("Teams"),"pin selected Teams call")
+        session.simulate(at:now,meeting:teamsMuted)
+        session.simulatedDecoder = { _,done in done(.success("Teams speech.")) }
+        let track: AudioOrigin.Track = key.app == .teamsSafari ? .safari : .application
+        session.receive(block(.microphone,0)); session.receive(block(track,0))
+        session.confirmMeet(teamsOpen,at:at(0.5))
+        session.receive(block(.microphone,0.5)); session.confirmMeet(teamsOpen,at:at(1))
+        r.finishAudio()
+        let saved = r.entries.filter { $0.audio?.session == session.id }
+        check(saved.count == 2 && saved.allSatisfy { $0.audio?.provider == .teams } &&
+              saved.contains { $0.audio?.track == track && $0.startedAt == now } &&
+              saved.contains { $0.audio?.track == .microphone && $0.startedAt == at(0.5) } && r.included.isEmpty,
+              "Teams keeps browser audio through mute, drops muted mic and excludes both tracks")
+        poll([key])
+        check(r.audio == nil && r.canRetryCall,"Finish suppresses just this Teams web call")
+    }
+    poll([chrome])
+    check(r.audio?.callKey == chrome,"finishing Teams in Chrome leaves Meet in Chrome enabled")
     r.pause()
+    let reopened = Recorder(options:Options(),base:base,simulated:true)
+    check(reopened.policy.callApps == [.teamsChrome,.teamsSafari,.chrome] &&
+          reopened.entries.filter { $0.audio?.provider == .teams }.count == 4 && reopened.included.isEmpty,
+          "Teams selections, provider and review exclusions survive reopening the project")
     var groups = SpeakerGroups()
     check(groups.assign([0,0]) == nil && groups.assign([.nan,0]) == nil,"ignore invalid voice samples")
     check(groups.assign([1,0]) == 1 && groups.assign([0,2]) == 2 && groups.assign([1,0.05]) == 1,"consistent anonymous labels")
@@ -6566,13 +6865,13 @@ private final class CallFixture: NSObject, CallNode {
         print("   Real Whisper check skipped (run ./setup-audio to enable).")
         return
     }
-    step("Real Whisper and per-call speaker labeling with Chrome, Safari and microphone samples")
+    step("Real Whisper and per-call speaker labeling for Meet and Teams in Chrome and Safari")
     let source = try AVAudioFile(forReading:folder.appendingPathComponent("jfk.wav"))
     check(source.processingFormat.sampleRate == 16000 && source.processingFormat.channelCount == 1,"speech test format")
     let buf = AVAudioPCMBuffer(pcmFormat:source.processingFormat,frameCapacity:AVAudioFrameCount(source.length))!
     try source.read(into:buf)
     let samples = Array(UnsafeBufferPointer(start:buf.floatChannelData![0],count:Int(buf.frameLength)))
-    for client in CallApp.primary {
+    for client in CallApp.automatic {
         let r = Recorder(options:Options(),base:root.appendingPathComponent("speech-integration-" + client.rawValue),simulated:true)
         r.appear()
         r.policy = Options(["--prompts-only"]).policy
@@ -6582,7 +6881,8 @@ private final class CallFixture: NSObject, CallNode {
         r.simulateAudioAccess(SetupAccess(microphone:.available,whisper:true))
         r.confirmSetup()
         let time = Date()
-        let key = CallKey(app:client,pid:101,call:"/abc-defg-hij")
+        let teams = client == .teamsChrome || client == .teamsSafari
+        let key = CallKey(app:client,pid:101,call:teams ? "teams:123456789012" : "/abc-defg-hij")
         let joined = MeetState(call:key.call,unmuted:true)
         r.detectCalls([key]); r.detectCalls([key])
         guard let call = r.audio else { check(false,"verified call should start"); continue }
@@ -6609,7 +6909,7 @@ private final class CallFixture: NSObject, CallNode {
         check(playback.hasPrefix("and so") && playback.contains("fellow americans") && mic.contains("your country") &&
               !mic.contains("fellow americans") && !playback.contains("your country"),"recover distinct phrases in the correct tracks")
         check(r.entries.allSatisfy { $0.audio?.engine == .whisper && $0.audio?.session == call.id },"Whisper and session metadata survive")
-        print("   Real speech · \(client.name) \(playback.debugDescription) · Mic \(mic.debugDescription) · \(String(format:"%.2f",Date().timeIntervalSince(time)))s")
+        print("   Real speech · \(client.callName) \(playback.debugDescription) · Mic \(mic.debugDescription) · \(String(format:"%.2f",Date().timeIntervalSince(time)))s")
         let hasSpeakers = FileManager.default.fileExists(atPath:folder.deletingLastPathComponent().appendingPathComponent("wespeaker.mlmodelc").path)
         if hasSpeakers {
             check(r.entries.contains { $0.audio?.track == client.track && $0.audio?.speaker == 1 } &&
@@ -6621,16 +6921,21 @@ private final class CallFixture: NSObject, CallNode {
         r.select([])
         let output = root.appendingPathComponent("speech-export-" + client.rawValue + ".jsonl")
         check(r.finishExport(to:output),"real speech in project export")
-        if let raw = try? Data(contentsOf:output) {
-            let rows = raw.split(separator:10)
-            let exported = String(decoding:raw,as:UTF8.self)
-            check(!exported.contains("abc-defg-hij") && !exported.contains("embedding") &&
-                  (!hasSpeakers || exported.contains("\"speaker\":1")) &&
-                  (client != .chrome || exported.contains("\"application\":\"chrome\"")),
-                  "only track, application and speaker metadata go out with the text")
-            check(rows.count == r.entries.count && rows.allSatisfy { String(decoding:$0,as:UTF8.self).contains("whisper_base_en") },
-                  "all real speech records export once")
-        }
+        let raw = try Data(contentsOf:output)
+        let exported = String(decoding:raw,as:UTF8.self)
+        check(!exported.contains("abc-defg-hij") && !exported.contains("123456789012") && !exported.contains("embedding") &&
+              (!hasSpeakers || exported.contains("\"speaker\":1")),"no room identifiers or voice profiles in the export")
+        struct Row: Decodable { let source: String; let audio: AudioOrigin }
+        let results = try raw.split(separator:10).map { try JSONDecoder().decode(Row.self,from:$0) }
+        check(results.count == r.entries.count && Set(results.map { $0.audio.track }) == [client.track,.microphone] &&
+              results.allSatisfy { $0.audio.engine == .whisper && $0.audio.provider == (teams ? .teams : nil) },
+              "both tracks export with the right provider and engine")
+        check(results.allSatisfy { row in
+            let app: CallApp? = row.audio.track == .safari ? nil : client.application
+            guard row.audio.application == app else { return false }
+            return row.audio.track != .microphone ||
+                (row.audio.speaker == nil && row.source == (teams ? "Teams · Microphone" : "Microphone"))
+        },"physical browser on call mic and Chrome playback, unchanged mic source and Safari playback")
     }
 }
 

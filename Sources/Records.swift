@@ -5,21 +5,30 @@ import Foundation
 struct AudioOrigin: Codable, Equatable {
     enum Track: String, Codable { case safari, microphone, application }
     enum Engine: String, Codable { case apple = "apple_on_device", whisper = "whisper_base_en" }
+    enum Provider: String, Codable { case teams }
     let session: UUID
     let track: Track
     let engine: Engine
     var application: CallApp? = nil
+    var provider: Provider? = nil
     var speaker: Int? = nil
     var speakerLabel: String {
         if track == .microphone { return "Local mic" }
         return speaker.map { "Speaker \($0) (estimated)" } ?? "Speaker unknown"
     }
     var label: String {
+        let prefix = provider == .teams ? "Teams · " : ""
         switch track {
-        case .safari: return "Safari audio"
-        case .microphone: return "Microphone"
-        case .application: return (application?.name ?? "App") + " audio"
+        case .safari: return prefix + "Safari audio"
+        case .microphone: return prefix + "Microphone"
+        case .application: return prefix + (application?.name ?? "App") + " audio"
         }
+    }
+    // Keep the stored and exported source stable. Older mic segments have no browser.
+    var displayLabel: String {
+        guard track == .microphone, let application, application.browser else { return label }
+        let service = provider == .teams ? "Teams" : "Meet"
+        return "\(service) in \(application.name) · Microphone"
     }
 }
 

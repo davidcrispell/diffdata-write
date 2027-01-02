@@ -17,7 +17,12 @@ and does not retrieve revision history.
 
 ### Apple silicon · macOS 14 or later
 
-[Download DiffData Write 0.6.45 (Build 58) for Mac](https://github.com/davidcrispell/diffdata-write/releases/download/v0.6.45/DiffData-Write-0.6.45-macOS-arm64.zip)
+**Use 0.6.48 (Build 61) for Teams Meet now in Chrome.** Run `./start` in
+the updated source folder. This build supports Microsoft Teams and Google
+Meet in Safari and Chrome, including tab switching after a call starts.
+
+[Download the previous Mac release, 0.6.45 (Build 58)](https://github.com/davidcrispell/diffdata-write/releases/download/v0.6.45/DiffData-Write-0.6.45-macOS-arm64.zip).
+That release supports Google Meet only for automatic calls.
 
 The prebuilt ZIP is about 150 MB. It includes the app, English Whisper and the
 speaker model. You can install offline without Xcode or developer tools.
@@ -119,9 +124,9 @@ Desktop chat history always needs a separate local choice.
 
 ## Set up permissions
 
-1. Select sources. For **Call and voice transcripts**, select the apps
-   where calls should start automatically. For manual sessions only, leave
-   the apps unchecked and choose a mode under **Prepare access for**.
+1. Select sources. For **Call and voice transcripts**, choose each service
+   and browser where calls should start automatically. For manual sessions
+   only, leave those boxes unchecked and choose a mode under **Prepare access for**.
 2. Click **Set up permissions…**. Allow the requested access in macOS and
    return to Write after each step. The guide skips existing grants and
    combines shared requests. If macOS asks you to reopen Write, the setup
@@ -136,7 +141,7 @@ Desktop chat history always needs a separate local choice.
 | App or browser fields | Accessibility |
 | Google Docs OCR (experimental) | Accessibility and Screen Recording |
 | App playback | Screen & System Audio Recording |
-| Voice call, including Google Meet in Chrome or Safari | Accessibility, Screen & System Audio Recording and Microphone |
+| Voice call, including Teams or Meet in Chrome or Safari | Accessibility, Screen & System Audio Recording and Microphone |
 | Mic only | Microphone |
 
 Some macOS versions call Accessibility **Device Control and Data Access**.
@@ -232,41 +237,47 @@ draft. JSONL keeps the source as `Signal` and leaves submission unconfirmed.
 Incoming messages require the separate **Shared capture…** workflow above.
 Selecting Signal for writing does not enable its separate call option.
 
-## Google Meet in Chrome and Safari
+## Microsoft Teams and Google Meet in Chrome and Safari
 
 1. Get everyone’s agreement before using call transcription. Write displays
    the recording state on this Mac only. It sends no participant notice.
 2. Open **Configure… → Call and voice transcripts**. Under **Auto-start on
-   Google Meet**, select **Meet in Chrome**, **Meet in Safari** or both. **Select all**
-   and imported setup files leave automatic calls off on a fresh project.
+   joined calls**, choose **Teams in Chrome**, **Teams in Safari**, **Meet in
+   Chrome** or **Meet in Safari**. Each choice is independent. Existing Meet
+   settings leave Teams off. **Select all** and imported setup files leave
+   automatic calls off on a fresh project.
 3. Complete **Set up permissions…** if shown, then choose **Start project**
    or **Save and resume**. Look for **Watching for joined calls**.
-4. Join one Google Meet with English controls. Leave the call visible until
-   Write shows the mic indicator. In Chrome, Write can follow the original
-   tab while its controls remain readable. In Safari, keep Meet selected
-   in its own window. You can work in other windows and apps. All audible tabs
-   of the chosen browser can be included. Mute unrelated tabs and use headphones.
+4. Join one call in the selected browser with English controls. For Teams,
+   choose to continue in the browser. Keep the call visible until Write
+   shows the mic indicator. You can then switch tabs in Safari and Chrome.
+   Write follows the original tab while it can verify the same meeting
+   and read its current controls. You can also work in other apps. All audible
+   tabs of the chosen browser can be included. Mute unrelated tabs and use headphones.
 5. Leave the call to finish automatically, or choose **Finish transcription**
    to save the last verified words and suppress that call. **Retry automatic
    calls** clears the suppression. **Pause** stops capture immediately and
    discards unfinished audio. Resuming reactivates the watcher.
-6. Open **Review records**. Speech starts excluded. Check the text and
-   estimated speaker numbers before including any segments in a local export.
+6. Open **Review records**. New browser call mic segments show the service
+   and browser, such as **Teams in Chrome · Microphone**. Speech starts
+   excluded. Check the text and estimated speaker numbers before including
+   any segments in a local export.
 
-Write checks the Meet address plus the leave and microphone controls. A
-lobby alone will not trigger it. If Chrome stops exposing the controls after
-a tab switch, return to Meet or move it to a dedicated window. Write drops
-audio it cannot verify. Automatic transcription can resume in the same
-session within four seconds. After that, Write watches for a new session.
+Write checks the browser address and the English leave and microphone
+controls. A Teams chat, a meeting invitation or a lobby alone cannot start
+transcription. Some Teams layouts hide the controls or their identifiers
+from macOS. If Write loses the controls, return to the call tab. Write
+discards unverified audio and can resume the same automatic session within
+four seconds. After that, Write watches for a new session.
+
 The default mic is a separate track. Mic audio is discarded when muted,
 subject to polling delay. The device stays open during mute. Use Finish
 or Pause before speaking privately.
 
-For manual recording, choose **Transcribe audio…** and select **Voice call**,
-**App playback** (no mic) or **Mic only** (independent of call mute).
-Other call apps are available for manual sessions only. Automatic
-transcription is limited to Google Meet in Chrome and Safari, including
-on projects created with older versions of Write.
+For manual recording, choose **Transcribe audio… → Voice call** and select
+the matching service and browser. **Teams** by itself selects the desktop
+app, which supports manual sessions only. **App playback** leaves the mic
+off. **Mic only** works independently of call mute.
 
 Whisper transcribes English locally. WeSpeaker estimates anonymous numbers
 for remote voices, one per speech segment. Short turns may be unlabeled.

@@ -72,7 +72,10 @@ struct SpeechClip {
     func entry(_ text: String, session: UUID, engine: AudioOrigin.Engine, app: CallApp? = nil) -> Entry? {
         let clean = text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !["[BLANK_AUDIO]","[SILENCE]","(silence)"].contains(clean) else { return nil }
-        let origin = AudioOrigin(session:session,track:track,engine:engine,application:track == .application ? app : nil)
+        let browserMic = track == .microphone && app?.browser == true
+        let origin = AudioOrigin(session:session,track:track,engine:engine,
+                                 application:track == .application || browserMic ? app?.application : nil,
+                                 provider:app?.teamsWeb == true ? .teams : nil)
         let result = Entry(id:UUID(),source:origin.label,method:.speech,startedAt:start,updatedAt:end,
                            fragments:[clean],audio:origin)
         return result.valid ? result : nil

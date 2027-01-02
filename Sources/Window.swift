@@ -657,14 +657,15 @@ struct Dashboard: View {
     }
     private var callOptions: some View {
         VStack(alignment:.leading,spacing:8) {
-            Text("Auto-start on Google Meet").fontWeight(.medium)
-            Text("Start transcription when you join in a selected browser. Get everyone’s agreement first. Write doesn’t notify participants.")
+            Text("Auto-start on joined calls").fontWeight(.medium)
+            Text("Choose where to transcribe Google Meet and Microsoft Teams calls. Get everyone’s agreement first. Write doesn’t notify participants.")
                 .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
-            HStack(spacing:18) {
-                ForEach(CallApp.primary,id:\.self) { app in callChoice(app) }
+            Grid(alignment:.leading,horizontalSpacing:24,verticalSpacing:8) {
+                GridRow { callChoice(.chrome); callChoice(.safari) }
+                GridRow { callChoice(.teamsChrome); callChoice(.teamsSafari) }
             }
             if !r.policy.callApps.isEmpty {
-                Text("Write needs English mute and leave controls. If switching Chrome tabs pauses transcription, return to Meet. Keep Safari Meet in its own window. Mute other tabs because their audio can be included.")
+                Text("Keep the call tab selected until transcription starts. If Write loses the English mic and leave controls after a tab switch, return to the call. Mute other tabs because their audio can be included.")
                     .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
             } else {
                 Picker("Prepare access for",selection:Binding(get:{ r.audioPreparation },set:r.prepareAudio)) {
@@ -1022,7 +1023,7 @@ struct Dashboard: View {
                 .accessibilityLabel("Include record").accessibilityValue("\(selected) of \(total)")
             VStack(alignment:.leading,spacing:7) {
                 HStack(spacing:9) {
-                    Text(record.source).fontWeight(.semibold)
+                    Text(record.first.audio?.displayLabel ?? record.source).fontWeight(.semibold)
                     Text(record.first.history != nil ? record.label : record.turnId == record.id ? "Prompt" :
                          record.first.method == .visibleResponse && record.source == Policy.chatName ? "ChatGPT reply" : record.label)
                         .foregroundStyle(uncertain ? Color.orange : quiet)
@@ -1302,8 +1303,9 @@ struct AudioSetup: View {
             }.labelsHidden().pickerStyle(.segmented).onChange(of:mode) { _,_ in consent = false }
             VStack(alignment:.leading,spacing:9) {
                 if mode.usesApp {
-                    Picker(mode == .meet ? "Call" : "App",selection:$client) {
-                        ForEach(CallApp.allCases,id:\.self) { option in
+                    Picker(mode == .meet ? "Call" : "App",selection:Binding(
+                        get:{ mode == .meet ? client : client.application },set:{ client = $0 })) {
+                        ForEach(mode == .meet ? CallApp.allCases : CallApp.playback,id:\.self) { option in
                             Text(mode == .meet ? option.callName : option.name).tag(option)
                         }
                     }.onChange(of:client) { _,_ in consent = false }

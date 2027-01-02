@@ -332,11 +332,11 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
         }
         input = source
         if let reader, let target {
-            let initial = await reader.read(following:callKey?.call).single
+            let initial = await reader.read(following:callKey?.call).single(for:client)
             try Task.checkCancellation()
             guard let initial, callKey == nil || callKey?.call == initial.call else {
                 if automatic { throw CallChanged() }
-                throw AudioIssue("Couldn’t verify one joined call in \(client.name). Show its English mute and leave buttons, or use App playback without the mic.")
+                throw AudioIssue("Couldn’t verify one joined call for \(client.callName). Show its English mute and leave buttons, or use App playback without the mic.")
             }
             callKey = CallKey(app:client,pid:target.processIdentifier,call:initial.call)
             armMeeting(initial,at:Date())
@@ -509,7 +509,7 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
             switch result {
             case .failure(let issue): failed = true; cancel(issue.message); return
             case .success(let text):
-                let entry = clip.entry(text,session:id,engine:speech.engine,app:client)
+                let entry = clip.entry(text,session:id,engine:speech.engine,app:mode.usesApp ? client : nil)
                 if let entry, clip.track != .microphone, let speakers {
                     labeling = Task { [weak self] in
                         let speaker = await speakers.label(clip.samples)
@@ -533,7 +533,7 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
             if store?(entry) == true {
                 saved += 1
                 let label = speaker.map { "Speaker \($0) · " } ?? ""
-                preview?("\(entry.source) · \(label)\(entry.text.prefix(150))")
+                preview?("\(entry.audio?.displayLabel ?? entry.source) · \(label)\(entry.text.prefix(150))")
             }
         }
         pump()
@@ -541,8 +541,8 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
     private func update() {
         guard phase == .listening else { return }
         if lostControls != nil {
-            changed?(client == .chrome
-                ? "Transcription paused. Return to the Meet tab so Write can check mute and leave."
+            changed?(CallApp.primary.contains(client.application)
+                ? "Transcription paused. Return to the call tab so Write can check mute and leave."
                 : "Waiting for call controls. Discarding unverified audio…")
             return
         }
