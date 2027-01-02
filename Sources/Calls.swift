@@ -7,7 +7,8 @@ enum CallApp: String, CaseIterable, Codable {
     case zoom, teams, slack, discord, signal, faceTime
 
     static let primary: [Self] = [.chrome, .safari]
-    static let automatic = allCases
+    // Other clients remain available for manual sessions only.
+    static let automatic = primary
     var name: String {
         switch self {
         case .safari: return "Safari"
@@ -84,6 +85,8 @@ enum CallScan: Equatable {
 struct CallTrigger {
     private var candidate: CallKey?
     private(set) var skipped: Set<CallKey> = []
+    // Recheck a possible join promptly without accepting a single observation.
+    var pollDelay: Duration { .milliseconds(candidate == nil ? 500 : 120) }
     mutating func ignore(_ call: CallKey) {
         candidate = nil
         skipped.insert(call)
@@ -115,7 +118,7 @@ actor CallReader {
         AXUIElementSetMessagingTimeout(app,0.10)
     }
 
-    func read() -> CallScan {
+    func read(following room: String? = nil) -> CallScan {
         guard AXIsProcessTrusted(), !Task.isCancelled else { return .none }
         if !prepared {
             if [.chrome,.brave,.edge,.arc,.slack,.discord,.signal,.teams].contains(client) {
@@ -128,7 +131,7 @@ actor CallReader {
         var windows = app.attr("AXWindows") as? [AXUIElement] ?? []
         if let main = app.child("AXMainWindow") ?? app.child("AXFocusedWindow"),
            !windows.contains(where:{ CFEqual($0,main) }) { windows.insert(main,at:0) }
-        return discovery.scan(windows)
+        return discovery.scan(windows,following:room)
     }
 }
 
@@ -152,6 +155,14 @@ struct CallWindows<Node: CallNode> {
         let mic: Node
     }
     private var cached: [Controls] = []
+    // Only an already verified Chrome call may be followed across tabs.
+    // Keep its top-level page, never a title, tab index or remembered mute state.
+    private struct ChromePage {
+        let window: Node
+        let page: Node
+        let call: String
+    }
+    private var background: ChromePage?
     private func button(_ item: Node) -> MeetState.Action? {
         guard item.attr("AXEnabled") as? Bool != false, item.attr("AXHidden") as? Bool != true else { return nil }
         for key in ["AXDescription","AXTitle","AXHelp"] {
@@ -160,8 +171,17 @@ struct CallWindows<Node: CallNode> {
         return nil
     }
 
-    mutating func scan(_ input: [Node]) -> CallScan {
+    mutating func scan(_ input: [Node], following room: String? = nil) -> CallScan {
         var windows = input
+        if client == .chrome, let room {
+            if let prior = cached.first(where:{ $0.call == room }), let page = prior.page {
+                background = ChromePage(window:prior.window,page:page,call:room)
+            }
+            if let prior = background,
+               prior.call != room || !input.contains(where:{ CFEqual($0,prior.window) }) {
+                background = nil
+            }
+        } else { background = nil }
         // Refresh the verified window first, even when another app is in front.
         if let last = cached.first, let i = windows.firstIndex(where:{ CFEqual($0,last.window) }) {
             windows.swapAt(0,i)
@@ -175,16 +195,26 @@ struct CallWindows<Node: CallNode> {
             if window.attr("AXHidden") as? Bool == true { continue }
             let url = client.browser ? window.url("AXDocument") : nil
             let expected = MeetState.callID(url)
-            if url != nil && expected == nil { continue }
+            let anchor = background.flatMap { CFEqual($0.window,window) ? $0 : nil }
+            if url != nil && expected == nil && anchor == nil { continue }
             let old = cached.first { CFEqual($0.window,window) }
+            var selected: Node?
             let controls: Controls
-            if let old, (!client.browser || old.call == expected &&
+            if let old, (!client.browser || client != .chrome && old.call == expected &&
                     old.page?.attr("AXHidden") as? Bool != true &&
                     MeetState.callID(old.page?.url("AXURL")) == old.call),
                button(old.leave) == .leave, let mic = button(old.mic), mic != .leave {
                 controls = old
-            } else if let found = find(in:window, expected:expected, previous:old, deadline:deadline) {
+            } else if let found = find(in:window, expected:expected, previous:old, deadline:deadline,
+                                       selected:&selected), url == nil || expected != nil {
                 controls = found
+            } else if let anchor, let selected, !CFEqual(selected,anchor.page),
+                      let activeURL = selected.url("AXURL") ?? url, MeetState.callID(activeURL) == nil,
+                      expected == nil, anchor.page.string("AXRole") == "AXWebArea",
+                      anchor.page.attr("AXHidden") as? Bool != true,
+                      MeetState.callID(anchor.page.url("AXURL")) == anchor.call,
+                      let verified = rescan(anchor,deadline:deadline) {
+                controls = verified
             } else {
                 if DispatchTime.now() >= deadline { return .none }
                 continue
@@ -197,8 +227,18 @@ struct CallWindows<Node: CallNode> {
         return result
     }
 
-    private func find(in window: Node, expected: String?, previous: Controls?, deadline: DispatchTime) -> Controls? {
-        var queue = [window], index = 0
+    private func rescan(_ anchor: ChromePage, deadline: DispatchTime) -> Controls? {
+        // Chrome can detach a background page from the window's children.
+        // Read its current subtree again, including rebuilt buttons. Do not
+        // fall back to old button objects if the page stops answering.
+        var selected: Node?
+        return find(in:anchor.window,root:anchor.page,expected:anchor.call,previous:nil,
+                    deadline:deadline,selected:&selected)
+    }
+
+    private func find(in window: Node, root: Node? = nil, expected: String?, previous: Controls?,
+                      deadline: DispatchTime, selected: inout Node?) -> Controls? {
+        var queue = [root ?? window], index = 0
         var page: Node?, leave: Node?, mic: Node?
         var call: String? = client.browser ? nil : "window-\(CFHash(window))"
         while index < queue.count && index < 1500 && DispatchTime.now() < deadline && !Task.isCancelled {
@@ -208,6 +248,7 @@ struct CallWindows<Node: CallNode> {
             if role == "AXWebArea" {
                 if page != nil || node.attr("AXHidden") as? Bool == true { continue }
                 if client.browser {
+                    selected = node
                     guard let id = MeetState.callID(node.url("AXURL")), expected == nil || id == expected else { return nil }
                     // Chromium can omit AXDocument. Re-find the selected top-level
                     // page before reusing its controls, even when it is cached.

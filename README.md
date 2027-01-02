@@ -10,6 +10,25 @@ and does not retrieve revision history.
 
 ## Install
 
+### Apple silicon · macOS 14 or later
+
+[Download DiffData Write 0.6.45 (Build 58) for Mac](https://github.com/davidcrispell/diffdata-write/releases/download/v0.6.45/DiffData-Write-0.6.45-macOS-arm64.zip)
+
+The prebuilt ZIP is about 149 MB. It includes the app, English Whisper and the
+speaker model. You can install offline without Xcode or developer tools.
+
+1. If Write is running, choose **Pause and Quit** from the menu bar.
+2. Extract the whole ZIP and open **Install.command** beside **Start-Here.html**.
+   Keep the **Support** folder in place until setup opens.
+3. Review the selected sources, follow **Set up permissions** if prompted,
+   then choose **Start project** or **Save and resume**.
+
+This build is signed locally and has not been notarized by Apple. macOS may
+block it. See the [release notes and checksum](https://github.com/davidcrispell/diffdata-write/releases/tag/v0.6.45)
+or build from source below.
+
+### Build from source
+
 On macOS 14 or later with Xcode Command Line Tools, run this in Terminal.
 
 ```sh
@@ -31,17 +50,24 @@ renewed macOS access.
 
 ## Record coding sessions
 
-In **Configure**, choose **Coding agents only** to select Claude Code,
-Codex CLI, Claude desktop and Codex desktop, with replies enabled.
-This shortcut replaces the proposed sources. You can edit them before
-choosing **Start project** or **Save and resume**. To keep other writing
-apps selected, use the individual source checkboxes and choose
-**Include ChatGPT desktop** under **Agent replies**.
+New projects open with **Coding agent transcripts** checked. This one
+checkbox controls Claude Code, Codex CLI, Claude desktop and Codex desktop,
+including new prompts, visible progress and replies. Clearing it leaves
+the other writing and audio choices unchanged. Review the selection before
+choosing **Start project** or **Save and resume**. Existing projects and
+limited setup files keep their own choices.
 
-Both CLIs work across project folders. Desktop capture needs Accessibility
-and can include unsent drafts. Earlier ChatGPT history is a separate opt-in.
-Open **Agent transcripts** for per-client reply counts, live progress and
-completed turns. Use **All records** to check drafts.
+Both CLIs work across project folders. Desktop capture needs Accessibility.
+Earlier ChatGPT history is a separate opt-in. Open **Agent transcripts** for
+per-client reply counts, live progress, completed turns and cleared drafts.
+
+In Codex and Claude desktop, Write keeps edits in memory until the input
+clears, then saves the last whole draft. Deleting everything can also clear
+the input, so the draft alone does not confirm a send. Switching apps,
+pausing and exporting leave unfinished prompts out of the project. If Write
+only saw an insertion, it skips that fragment. A separate session record
+or a verified chat exchange can still supply the full prompt. Existing
+records from older builds stay intact.
 
 ## Use a setup file
 
@@ -111,6 +137,20 @@ Desktop chat history always needs a separate local choice.
 Some macOS versions call Accessibility **Device Control and Data Access**.
 Manual sessions can request access when you start them. Automatic calls
 require access at setup and only run during an active project.
+
+If a permission looks enabled in Settings but is still missing in Write,
+choose **Restart & check**. If it stays missing, choose **Repair…** beside
+that permission and confirm **Reset and reopen**. Approve the new macOS
+request and return to Write. Repair only resets the selected missing
+decisions for standard Write. A newly signed build may still need a fresh
+Microphone approval.
+
+If **DiffData Write** is missing from **Screen & System Audio Recording**,
+use **+** in the top list. Authenticate on your Mac. In the file picker,
+press **Shift–Command–G**, enter `~/Applications/DiffData Write.app`, then
+press Return and choose **Open**. Use **Quit & Reopen** if prompted. Your
+setup choices should still be there. Check for **All set** in Write before
+starting automatic calls.
 
 ## Shared capture (experimental)
 
@@ -192,13 +232,14 @@ Selecting Signal for writing does not enable its separate call option.
 1. Get everyone’s agreement before using call transcription. Write displays
    the recording state on this Mac only. It sends no participant notice.
 2. Open **Configure… → Call and voice transcripts**. Under **Auto-start on
-   calls**, select **Meet in Chrome**, **Meet in Safari** or both. **Select all**
+   Google Meet**, select **Meet in Chrome**, **Meet in Safari** or both. **Select all**
    and imported setup files leave automatic calls off on a fresh project.
 3. Complete **Set up permissions…** if shown, then choose **Start project**
    or **Save and resume**. Look for **Watching for joined calls**.
-4. Join one Google Meet with English controls. Use a separate window and
-   leave the Meet tab selected there. You can work in other windows and apps.
-   Wait for **Transcribing** and check the mic indicator. All audible tabs
+4. Join one Google Meet with English controls. Leave the call visible until
+   Write shows the mic indicator. In Chrome, Write can follow the original
+   tab while its controls remain readable. In Safari, keep Meet selected
+   in its own window. You can work in other windows and apps. All audible tabs
    of the chosen browser can be included. Mute unrelated tabs and use headphones.
 5. Leave the call to finish automatically, or choose **Finish transcription**
    to save the last verified words and suppress that call. **Retry automatic
@@ -208,18 +249,19 @@ Selecting Signal for writing does not enable its separate call option.
    estimated speaker numbers before including any segments in a local export.
 
 Write checks the Meet address plus the leave and microphone controls. A
-lobby alone will not trigger it. If the controls disappear, Write drops
-unverified audio. A short interruption can resume in the same session.
-Longer interruptions end the session, with automatic detection still on.
+lobby alone will not trigger it. If Chrome stops exposing the controls after
+a tab switch, return to Meet or move it to a dedicated window. Write drops
+audio it cannot verify. Automatic transcription can resume in the same
+session within four seconds. After that, Write watches for a new session.
 The default mic is a separate track. Mic audio is discarded when muted,
 subject to polling delay. The device stays open during mute. Use Finish
 or Pause before speaking privately.
 
 For manual recording, choose **Transcribe audio…** and select **Voice call**,
 **App playback** (no mic) or **Mic only** (independent of call mute).
-**Other call apps** is experimental. Each needs recognizable English call
-controls. Current options include Meet in Edge, Brave, Arc and Firefox,
-plus Zoom, Teams, Slack, Discord, Signal and FaceTime.
+Other call apps are available for manual sessions only. Automatic
+transcription is limited to Google Meet in Chrome and Safari, including
+on projects created with older versions of Write.
 
 Whisper transcribes English locally. WeSpeaker estimates anonymous numbers
 for remote voices, one per speech segment. Short turns may be unlabeled.
@@ -247,7 +289,7 @@ responsible for the collection. A future version could work as follows.
 
 ## ChatGPT desktop replies
 
-Choose **Include ChatGPT desktop** under **Agent replies**. Send a prompt
+Check **Coding agent transcripts** in **Configure**. Send a prompt
 while recording. You can work in another app or another chat. Write keeps
 checking each pending turn in its original window through Accessibility.
 If ChatGPT unloads the conversation, reopen it in the same window within
@@ -289,9 +331,18 @@ updates and replies already in the project, oldest first. Use the conversation
 menu to switch chats. During each recording interval, Write gives each
 identified CLI session a random local conversation ID. The provider’s ID
 stays out of the export. Pausing or restarting begins a new interval.
-**Other recorded exchanges** can include messages from different chats. Changing views doesn't change the export selection.
+**Other recorded exchanges** can include messages from different chats.
+If Write saw a whole desktop draft and the input cleared, the draft stays
+here while Write looks for a reply and after the check ends. Clearing the
+input can also mean deleting the draft. These drafts count separately
+until a reply is linked. Changing views leaves the export selection alone.
 
-In **Configure → Agent replies**, choose **Include ChatGPT desktop** and
+If you send a follow-up before Write finishes checking a Codex desktop
+answer, Write can retry the previous turn while the original prompt and
+completed answer are still available in the same panel. This uses the
+active recording and requires no earlier history access.
+
+Under **Coding agent transcripts**, expand **Earlier ChatGPT history** and
 enable **Collect earlier messages in recorded ChatGPT chats**. This is a
 separate choice for each project. It can bring in messages written before
 the project started or while recording was paused. Leave it off if you
@@ -339,7 +390,7 @@ start and update timestamps describe when Write collected the text.
 
 ## Progress updates in coding sessions
 
-With **Agent replies** enabled, the coding readers keep public progress
+With **Coding agent transcripts** enabled, the coding readers keep public progress
 messages together with the final reply. Claude Code can emit text before
 a tool call. Codex CLI can mark an interim message as commentary.
 Write keeps these updates in order under the same prompt. Raw tool inputs,
@@ -356,7 +407,7 @@ text Claude no longer exposes.
 
 ## Codex CLI replies
 
-Select **Codex CLI** and enable **Agent replies**. Start or resume recording,
+Check **Coding agent transcripts**. Start or resume recording,
 then send a new prompt in the CLI. Write reads the local session files even
 when you switch apps. Once the turn finishes, look for **Codex CLI** and
 **Agent reply** under its prompt. No hooks or screen access are
@@ -364,7 +415,7 @@ required for CLI replies. Earlier turns stay out of the project.
 
 ## Claude desktop replies
 
-Select **Claude** and enable **Agent replies**. With recording active, send a
+Check **Coding agent transcripts**. With recording active, send a
 new prompt in the Claude desktop app. Leave that conversation open while
 Claude finishes. You can switch to another app. Look for **Claude · Agent
 reply** in Write under the matching prompt. This uses Accessibility

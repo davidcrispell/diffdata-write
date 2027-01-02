@@ -140,7 +140,10 @@ struct SpeechCuts {
             }
             if speech.isEmpty && !loud {
                 lead.append(contentsOf:part)
-                if lead.count > 10 * frame { lead.removeFirst(frame) }
+                // Allow a soft first syllable to precede the voice threshold.
+                // Only samples already admitted by the call's mute gate reach here.
+                let leadFrames = track == .microphone ? 25 : 10
+                if lead.count > leadFrames * frame { lead.removeFirst(frame) }
             } else {
                 if speech.isEmpty {
                     start = base.addingTimeInterval(Double(index-lead.count)/rate)

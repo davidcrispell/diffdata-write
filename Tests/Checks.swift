@@ -504,6 +504,10 @@ private func event(_ message: String, at time: Date = Date().addingTimeInterval(
     check(r.showRecovery && !r.access && !r.screens,"request does not count as approval")
     try render(r,"stale")
     var pending = PermissionPlan()
+    let key = PermissionPlan.Step.screen.requestKey(identity:"first")
+    check(key != PermissionPlan.Step.screen.requestKey(identity:"rebuilt") &&
+          key != PermissionPlan.Step.accessibility.requestKey(identity:"first"),
+          "prompt history is separate for two copies of one build and for each service")
     pending.requested = [.screen,.accessibility]
     check(!pending.canRequest(.accessibility,policy:r.policy,access:false,screens:false,automatic:true),"no automatic repeat")
     check(pending.canRequest(.accessibility,policy:r.policy,access:false,screens:false,automatic:false),"manual AX retry reaches native request")
@@ -593,7 +597,9 @@ private func event(_ message: String, at time: Date = Date().addingTimeInterval(
     fresh.appear()
     check(fresh.configuring && fresh.repairSetup && !fresh.changedIdentity && !fresh.showRecovery &&
           fresh.policy == original.policy && fresh.includeEstimates && !fresh.live,"fresh process restores setup without another reset")
+    check(fresh.permissionQueue == [.accessibility],"a manual repair only resumes the selected missing service")
     fresh.simulateAccess(true,screen:true,test:.checking)
+    fresh.advancePermissions()
     check(fresh.mayStart && !fresh.live,"grants unblock writing while Docs checks in the background")
     fresh.simulateAccess(true,screen:true)
     await fresh.refreshMissingAccess(confirmed:choices)
@@ -701,6 +707,35 @@ private func event(_ message: String, at time: Date = Date().addingTimeInterval(
         check(ordinary.simulatedResets.isEmpty,"no automatic reset on first install, app reopen, CLI or explicit repair")
         if ordinary.live { ordinary.pause() }
     }
+    let draftRoot = root.appendingPathComponent("pre-checkbox")
+    let drafts = try ProjectStore(root:draftRoot)
+    var four = Policy()
+    four.docs = false; four.vision = false; four.manualAudio = true; four.automaticCalls = [.chrome,.safari]
+    try drafts.savePending(PendingSetup(projectID:nil,policy:four,openAtLogin:false,includeEstimates:false,
+        requireGrants:false,requestOnInstall:false))
+    let revised = Recorder(options:upgrade,base:draftRoot,simulated:true)
+    revised.simulateAccess(true,screen:false)
+    revised.appear()
+    await revised.settleInstallRefresh()
+    check(revised.policy.allCodingAgents && !revised.policy.readEarlierChatGPT &&
+          revised.policy.callApps == [.chrome,.safari] && revised.simulatedResets == [.screen] && !revised.live,
+          "a pre-checkbox draft carries the two browsers forward and repairs only missing screen access")
+    let fresh = Recorder(options:Options(["--show"]),base:draftRoot,simulated:true)
+    fresh.appear()
+    check(fresh.policy.allCodingAgents && !fresh.live && fresh.simulatedResets.isEmpty,"reopen stays in setup")
+    fresh.policy.replyScope = .off
+    _ = fresh.saveSetup()
+    let limited = Recorder(options:upgrade,base:draftRoot,simulated:true)
+    check(!limited.policy.collectReplies,"a newer prompts-only draft remains narrowed")
+    var meet = Options(["--prompts-only"]).policy
+    meet.tools = []; meet.manualAudio = true; meet.automaticCalls = [.chrome]
+    try drafts.savePending(PendingSetup(projectID:nil,policy:meet,openAtLogin:false,includeEstimates:false,
+        requireGrants:false,requestOnInstall:false))
+    let audioOnly = Recorder(options:upgrade,base:draftRoot,simulated:true)
+    audioOnly.appear()
+    await audioOnly.settleInstallRefresh()
+    check(audioOnly.simulatedResets == [.accessibility,.screen] && !audioOnly.policy.hasAgents && !audioOnly.live,
+          "Chrome-only setup repairs both required decisions and never touches microphone")
     let narrow = Recorder(options:Options(["--reinstall","--no-vision"]),base:path,simulated:true)
     narrow.appear()
     await narrow.settleInstallRefresh()
@@ -2533,10 +2568,10 @@ private func lineEvidenceChecks() {
         let editor = key(147,rect,context:Policy.codexID,identifier:"editor")
         send(r,editor,"",0,0); send(r,editor,lead,200,25)
         r.changeFocus()
-        let prior = r.entries.first?.id
+        check(r.entries.isEmpty, "a focused Codex draft stays in memory through an app switch")
         send(r,editor,lead,540000,9000); send(r,editor,next,540150,12)
         send(r,editor,"",540300,130)
-        check(r.entries.count == 1 && r.entries.first?.text == next && r.entries.first?.id == prior &&
+        check(r.entries.count == 1 && r.entries.first?.text == next &&
               r.entries.first?.canHaveReply == true,"same Codex draft survives a nine-minute switch and remains reply-eligible")
         r.pause()
     }
@@ -3325,7 +3360,20 @@ private final class ChatFixture: ChatHierarchy {
         let main = Recorder(options:Options(["--show"]),base:root.appendingPathComponent("agent-main"),simulated:true)
         main.appear()
         main.simulateAccess(true,screen:false)
-        main.chooseCodingAgents()
+        check(main.policy.allCodingAgents && !main.policy.readEarlierChatGPT && !main.live,
+              "a fresh wizard offers four clients with replies but no history")
+        main.policy.manualAudio = true
+        main.selectCallApp(.safari,on:true)
+        main.policy.earlierChatGPT = true
+        main.selectCodingAgents(false)
+        check(!main.policy.hasAgents && !main.policy.collectReplies && !main.policy.readEarlierChatGPT &&
+              main.policy.callApps == [.safari] && main.policy.docs && main.policy.apps[Policy.slackID] != nil,
+              "the single checkbox clears all four and history without changing Meet or writing")
+        let saved = Recorder(options:Options(["--show","--reinstall"]),base:root.appendingPathComponent("agent-main"),simulated:true)
+        check(!saved.policy.hasAgents && !saved.policy.collectReplies,"clearing the group survives an upgrade")
+        main.policy = Options(["--prompts-only"]).policy
+        main.policy.tools = []
+        main.selectCodingAgents(true)
         check(main.policy == .codingAgents && !main.live && main.policy.readChatGPT && !main.policy.readEarlierChatGPT,
               "the regular app stages the same four sources without starting collection or reading history")
         check(main.accessChecklist == [.accessibility],"the agent preset only requests Accessibility")
@@ -3344,7 +3392,7 @@ private final class ChatFixture: ChatHierarchy {
         check(main.claudePreview == nil && !main.canChooseCodingAgents,"pause clears the preview and the shortcut only works in setup")
     }
     var p = Policy()
-    check(p.replyScope == .off && p.replyScopes == [.off,.agents,.withChatGPT],"new projects start with replies off")
+    check(p.replyScope == .off && p.replyScopes == [.off,.agents,.withChatGPT],"a neutral policy grants no reply access")
     p.agentReplies = true
     let old = try JSONDecoder().decode(Policy.self,from:JSONEncoder().encode(p))
     check(old.replyScope == .agents && !old.readChatGPT,"upgrading a local reply choice never starts visible ChatGPT capture")
@@ -3598,8 +3646,8 @@ private final class ChatFixture: ChatHierarchy {
         r.simulateAccess(true,screen:true)
         r.policy.apps = [app:name]
         r.policy.docs = false; r.policy.slackWeb = false; r.policy.tools = []
-        r.policy.agentReplies = true
-        check(!r.policy.readChatGPT,"local transcript consent alone cannot authorize visible ChatGPT chats")
+        r.policy.replyScope = .agents
+        check(r.policy.collectReplies && !r.policy.readChatGPT,"local transcript consent alone cannot authorize visible ChatGPT chats")
         r.policy.visibleChatGPT = true
         if app == Policy.codexID { try render(r,"desktop-opt-in") }
         r.confirmSetup()
@@ -4015,8 +4063,9 @@ private func cliProgressChecks() throws {
     let r = Recorder(options:Options(["--show"]),base:base,simulated:true)
     r.appear()
     r.simulateAccess(true,screen:true)
-    check(!r.policy.collectReplies && !Options(["--prompts-only"]).policy.collectReplies &&
-          !TestSource.claude.policy.collectReplies,"default, tests and prompts-only are off")
+    check(r.policy.allCodingAgents && !r.policy.readEarlierChatGPT && !Options(["--prompts-only"]).policy.collectReplies &&
+          !TestSource.claude.policy.collectReplies,"only interactive setup offers all four clients by default")
+    r.policy.replyScope = .off
     r.confirmSetup()
     now = Date().addingTimeInterval(0.05)
     try append(event("just a prompt",at:now),to:app)
@@ -4171,7 +4220,7 @@ private func cliProgressChecks() throws {
     check(![a,b,c,d].contains { encoded.contains($0.uuidString) } && !encoded.contains("private") &&
           !encoded.contains("sessionId"),"provider metadata and filtered content never enter JSONL")
     another.configure()
-    check(!another.policy.collectReplies,"new projects ask again")
+    check(another.policy.allCodingAgents && !another.policy.readEarlierChatGPT && !another.live,"stage the new project without history or capture")
 }
 
 @MainActor private func portableSetups(_ root: URL) throws {
@@ -4211,7 +4260,7 @@ private func cliProgressChecks() throws {
     try check(store.load() == existing && r.openAtLogin && !r.includeEstimates && !r.login.activeInTests,
               "import cannot change login, export preferences or existing project")
     try render(r,"focus-import")
-    r.chooseCodingAgents()
+    r.selectCodingAgents(true)
     check(!r.canChooseCodingAgents && r.policy == focus.offered && !r.policy.collectReplies,
           "a restricted setup cannot be broadened by the coding preset")
     r.simulateAccess(true,screen:true,test:.checking)
@@ -4362,7 +4411,7 @@ private func cliProgressChecks() throws {
     check(solo.accessChecklist == [.microphone] && solo.missingAccess.isEmpty,"mic alone never requests screen or AX")
     try render(solo,"voice-guide")
     solo.prepareAudio(.safari)
-    check(solo.accessChecklist == [.screen],"Safari playback never requests mic")
+    check(solo.accessChecklist == [.screen] && solo.missingAccess == [.screen],"manual playback can repair screen without AX or mic")
     solo.prepareAudio(.meet)
     solo.guidePermissions()
     solo.stopPermissionGuide()
@@ -4577,6 +4626,8 @@ private func cliProgressChecks() throws {
         openCLIStyleList()
         try completedWorkReply(root)
         try liveChatUpdates(root)
+        try finalAgentPrompts(root)
+        try unmatchedDesktopPrompts(root)
         try backgroundWorkReplies(root)
         try earlierChatHistory(root)
         try numberedClaudeReplies(root)
@@ -4811,8 +4862,8 @@ private func exerciseReplySurface() {
     var s = "Gr"
     for c in question.dropFirst(2) { s.append(c); feed(s) }
     feed("")
-    guard let partial = r.entries.first else { check(false,"captured insertion"); return }
-    check(partial.text == String(question.dropFirst()) && !partial.canHaveReply &&
+    guard let id = r.latestDesktopPrompt else { check(false,"checking a candidate in memory"); return }
+    check(r.entries.isEmpty && r.exportRecords.isEmpty &&
           r.lastDesktopNote?.contains("partial draft") == true,"the leading letter remains provisional")
     pane.visibleItems = [old,qh,q,ah,a,done]
     let complete = scan(base)
@@ -4825,7 +4876,6 @@ private func exerciseReplySurface() {
     form.chatBounds = CGRect(x:355,y:615,width:690,height:120)
     check(scan(base).answer == answer,"the small verified input form can locate the same pane after a clear")
     editor.chatBounds = measured
-    let id = partial.id
     func read(_ sample: DesktopReplySample, _ time: Double) {
         r.acceptDesktopSample(sample,key:key,expected:id,now:now.addingTimeInterval(time))
     }
@@ -4833,9 +4883,9 @@ private func exerciseReplySurface() {
     let longer = scan(base)
     check(!longer.wholeUserBubble,"matching just the start of a longer user message is not proof")
     read(longer,1); read(longer,3)
-    check(r.entries == [partial],"no prefix adoption on longer user text")
+    check(r.entries.isEmpty,"no prefix adoption on longer user text")
     read(complete,5)
-    check(r.entries == [partial],"one sample never changes a stored insertion")
+    check(r.entries.isEmpty,"one sample cannot persist an insertion")
     read(complete,7); read(complete,9)
     check(r.entries.count == 2 && r.entries.first?.replyTo == id && r.entries.first?.text == answer &&
           r.entries.last?.text == question && r.entries.last?.edit?.visibleInitial == true,
@@ -5316,10 +5366,10 @@ private func openCLIStyleList() {
         r.observe(.field(key,Policy.chatName,snap(s+"\u{fffc}",n),true))
     }
     feed("")
-    guard let entry = r.entries.first, entry.text == prompt else { check(false,"full five-character insertion available"); return }
-    let id = entry.id, now = Date()
-    check(entry.edit?.basis == .insertion && !entry.canHaveReply && r.pendingChatStatus(id) != nil,
-          "a complete insertion begins a provisional watch without changing the prompt")
+    guard let id = r.latestDesktopPrompt else { check(false,"checking a five-character insertion"); return }
+    let now = Date()
+    check(r.entries.isEmpty && r.pendingChatStatus(id) != nil,
+          "a complete insertion begins a provisional watch entirely in memory")
     @discardableResult func read(_ t:Double) -> DesktopReplySample {
         let sample = WorkConversation.read(editor,window:window,frame:frame,before:base,prompt:prompt,sawStop:t>1)
         r.acceptPendingReply(sample,key:key,expected:id,now:now.addingTimeInterval(t))
@@ -5329,12 +5379,12 @@ private func openCLIStyleList() {
     let pending = read(1)
     check(pending.status == .streaming && pending.answer == nil && r.pendingChatPreview(id) == "I checked the file.",
           "preview preserves inline words and drops the desktop activity label")
-    check(r.entries == [entry] && !r.exportRecords.contains(where: { $0.first.method.isReply }),
+    check(r.entries.isEmpty && r.exportRecords.isEmpty,
           "live text does not enter the project or export")
     send.label = "Send message"
     let early = read(2)
     read(5)
-    check(early.answer == nil && r.entries == [entry],"a temporary send button and stable progress are insufficient")
+    check(early.answer == nil && r.entries.isEmpty,"a temporary send button and stable progress are insufficient")
     send.label = "Stop working"
     pane.childrenInChat = prefix + [text("I found")]
     read(5.1)
@@ -5350,7 +5400,7 @@ private func openCLIStyleList() {
     pane.childrenInChat = prefix + [text("I checked the file."),text("Read files"),ReplyFixture("AXHeading",nil,"ChatGPT said:"),
         text("I "),text("opened "),text("the guide"),text(", then closed it."),text("The kite is green."),button("Copy")]
     let complete = read(6)
-    check(complete.answer == answer && r.pendingChatPreview(id) == (updates+[answer]).joined(separator:"\n\n") && r.entries.count == 1,
+    check(complete.answer == answer && r.pendingChatPreview(id) == (updates+[answer]).joined(separator:"\n\n") && r.entries.isEmpty,
           "the final section follows both updates, even when one has vanished from the pane")
     let layout = complete.layout ?? []
     let encoded = String(decoding:try JSONEncoder().encode(layout),as:UTF8.self)
@@ -5436,6 +5486,123 @@ private func openCLIStyleList() {
     check(r.entries.count == 3 && r.entries.first?.text == full && r.pendingChatStatus(r.entries[0].id) != nil,
           "a confirmed draft returning unchanged after a read interruption can start one reply watch")
     r.pause()
+}
+
+@MainActor private func finalAgentPrompts(_ root: URL) throws {
+    step("One whole desktop prompt at clear even after a delayed inline correction")
+    for (bundle,source) in [(Policy.codexID,Policy.chatName),(Policy.claudeID,"Claude")] {
+        let path = root.appendingPathComponent("final-prompts-" + bundle)
+        let r = Recorder(options:Options(["--show"]),base:path,simulated:true)
+        r.appear(); r.simulateAccess(true,screen:false); r.policy = .codingAgents; r.confirmSetup()
+        let vault = try ProjectStore(root:path).vault(for:r.project!)
+        let key = FieldID(pid:9681,field:AXUIElementCreateApplication(9682),context:bundle,
+            composer:ComposerLocation(window:AXUIElementCreateApplication(9683),role:"AXTextArea",identifier:"editor",bounds:nil))
+        var now = Date()
+        func read(_ s:String, _ pos:Int? = nil, age:Double = 0.08, delay:Double = 0.13) {
+            now.addTimeInterval(delay)
+            var value = snap(s,pos)
+            value.activityAge = age
+            r.observe(.field(key,source,value,age < Snapshot.recentActivityWindow),now:now)
+        }
+        let prefix = "Please check the kite. 🪁\n\nWhich color did"
+        let suffix = " we see over the river?"
+        let original = prefix + suffix
+        let corrected = prefix + " they say" + suffix
+        let final = corrected + " Check the second photo."
+        read(""); read(original)
+        r.simulateFieldCheckpoint()
+        try check(r.entries.isEmpty && r.reviewRecords.isEmpty && r.transcripts.isEmpty && vault.all().isEmpty,
+                  "\(source) idle checkpoint cannot persist a half-written message")
+        // The value changes after the click but the activity clock still
+        // describes the pause. The next poll has only the new tail.
+        read(corrected,prefix.utf16.count+9,age:2.8,delay:3)
+        read(final); r.simulateFieldCheckpoint()
+        try check(r.entries.isEmpty && vault.all().isEmpty,"\(source) no insertion or stale draft before clear")
+        read("")
+        try check(r.entries.count == 1 && r.entries.first?.text == final &&
+                  r.reviewRecords.first?.kind == .draft && r.entries.first?.canHaveReply == true &&
+                  r.transcripts.first?.draftCount == 1 && vault.all().map(\.text) == [final],
+                  "\(source) exactly one complete edited prompt survives a clear and vault reload")
+        guard let promptID = r.entries.first?.id else { continue }
+        read("This draft is still being edited."); r.changeFocus()
+        read("Existing prefill"); read("Existing prefill with a short edit"); read("")
+        read("This will be interrupted."); r.observe(.unavailable(key.pid,"Busy"),now:now.addingTimeInterval(4))
+        read("",delay:5); read("Another draft before pausing."); r.pause()
+        try check(r.entries.map(\.id) == [promptID] && vault.all().map(\.text) == [final],
+                  "\(source) focus, prefill, interrupted reads and pause never publish fragments")
+        r.start()
+        read(""); read("Please correct the spelling.")
+        read("Please correct my spelling.",17)
+        read("")
+        check(r.entries.count == 2 && r.entries.first?.text == "Please correct my spelling.",
+              "\(source) a second inline replacement forms a separate whole draft")
+        read("A private unfinished note")
+        let out = root.appendingPathComponent("final-prompts-" + bundle + ".jsonl")
+        guard r.finishExport(to:out) else { check(false,"\(source) export with unfinished input"); continue }
+        let rows = try Data(contentsOf:out).split(separator:10).map {
+            try JSONSerialization.jsonObject(with:Data($0)) as! [String:Any]
+        }
+        check(rows.compactMap{$0["text"] as? String} == [final,"Please correct my spelling."] &&
+              rows.allSatisfy{ $0["kind"] as? String == "chat_draft" && $0["submissionConfirmed"] as? Bool == false },
+              "\(source) no inserts, prior versions, pending note or fabricated submissions in export")
+    }
+}
+
+@MainActor private func unmatchedDesktopPrompts(_ root: URL) throws {
+    step("Desktop drafts stay visible after a lost preview without confirming a submission")
+    let path = root.appendingPathComponent("unmatched-desktop")
+    let r = Recorder(options:Options(["--show"]),base:path,simulated:true)
+    r.appear(); r.simulateAccess(true,screen:false)
+    r.policy.apps = [Policy.codexID:Policy.chatName, Policy.claudeID:"Claude"]
+    r.policy.tools = []; r.policy.docs = false; r.policy.slackWeb = false
+    r.policy.replyScope = .withChatGPT; r.confirmSetup()
+    let window = AXUIElementCreateApplication(9672)
+    let key = FieldID(pid:9671,field:AXUIElementCreateApplication(9673),context:Policy.codexID,
+        composer:ComposerLocation(window:window,role:"AXTextArea",identifier:"editor",bounds:nil))
+    let prompt = "One word was missing from the opening line. \nCan you check the other tab?"
+    for s in ["",prompt,""] { r.observe(.field(key,Policy.chatName,snap(s),true)) }
+    let original = r.entries.first!, id = original.id, now = Date()
+    check(r.pendingChatPreview(id) == nil && r.pendingChatStatus(id) != nil &&
+          r.transcripts.first?.turns.map(\.id) == [id] && r.transcripts.first?.draftCount == 1,
+          "a cleared desktop prompt appears immediately without waiting for preview text")
+    for (offset,status) in [DesktopReplyStatus.streaming,.disconnected,.streaming,.left].enumerated() {
+        r.acceptPendingReply(DesktopReplySample(status),key:key,expected:id,now:now.addingTimeInterval(Double(offset+1)))
+    }
+    check(r.transcripts.first?.id == .unlinked && r.transcripts.first?.replyCount == 0 &&
+          r.transcripts.first?.turns.first?.records.first?.preview == prompt && r.entries == [original],
+          "losing the chat after generation keeps the whole prompt in Other recorded exchanges")
+    r.acceptPendingReply(DesktopReplySample(.noPrompt),key:key,expected:id,now:now.addingTimeInterval(3601))
+    check(r.pendingChatStatus(id) == nil && r.transcripts.first?.draftCount == 1,
+          "watch expiry does not hide an unmatched draft")
+    let export = try JSONSerialization.jsonObject(with:JSONEncoder().encode(r.exportRecords.first!)) as! [String:Any]
+    check(export["submissionConfirmed"] as? Bool == false && export["kind"] as? String == "chat_draft" &&
+          export["turnId"] == nil && export["replyTo"] == nil,
+          "review never promotes a clear to a submitted prompt or exports a fabricated link")
+    r.reviewing = true; r.reviewingTranscripts = true
+    try render(r,"unmatched-draft")
+    r.pause()
+    let restored = Recorder(options:Options(["--show"]),base:path,simulated:true)
+    check(!restored.live && restored.transcripts.first?.turns.map(\.id) == [id] &&
+          restored.transcripts.first?.counts == "0 prompts · 0 replies · 1 draft",
+          "a project reopens with its unpaired draft and no active watcher")
+    func observation(_ source:String,_ basis:EditSummary.Basis,_ end:EditSummary.End,
+                     _ issue:EditSummary.Interruption? = nil) -> Entry {
+        Entry(id:UUID(),source:source,method:.field,startedAt:now,updatedAt:now,fragments:["A different draft."],
+              edit:EditSummary(basis:basis,revisions:3,end:end,interruption:issue))
+    }
+    let claude = observation("Claude",.draft,.cleared)
+    let drafts = [observation(Policy.chatName,.draft,.editing), observation(Policy.chatName,.draft,.focus),
+                  observation(Policy.chatName,.insertion,.cleared), observation(Policy.chatName,.draft,.change,.activity),
+                  observation(Policy.chatName,.draft,.cleared,.selection), observation("Slack",.draft,.cleared)]
+    let review = WritingRecord.transcripts(WritingRecord.group(drafts + [claude,original]))
+    check(review.count == 1 && review.first?.turns.map(\.id) == [id,claude.id] && review.first?.draftCount == 2,
+          "only whole cleared agent drafts qualify, never partial insertions, interruptions or unrelated text")
+    let answer = Entry(id:UUID(),source:original.source,method:.visibleResponse,startedAt:now,updatedAt:now,
+                       fragments:["I checked the second tab."],replyTo:id)
+    let paired = WritingRecord.transcripts(WritingRecord.group([answer,original]))
+    check(paired.count == 1 && paired.first?.counts == "1 prompt · 1 reply" &&
+          paired.first?.turns.first?.records.map(\.id) == [id,answer.id],
+          "a later answer completes the original row exactly once")
 }
 
 @MainActor private func backgroundWorkReplies(_ root: URL) throws {
@@ -5565,6 +5732,42 @@ private func openCLIStyleList() {
     check(retained()?.answer == "A violet kite.","the verified message panel can finish after the input disappears")
     done.label = "Copy"
     check(retained()?.answer == nil,"a generic Copy without a composer cannot end the pending turn")
+    do {
+        // The first answer is still mounted, but the latest speaker now
+        // belongs to a second turn. Neither its text nor its buttons apply.
+        let user = ReplyFixture("AXHeading",nil,"You said:")
+        let assistant = ReplyFixture("AXHeading",nil,"ChatGPT said:")
+        let question = q.childrenInChat!.first!
+        let response = ReplyFixture("AXStaticText",nil,"A violet kite.")
+        let first = [user,question,assistant,response,done]
+        let next = [ReplyFixture("AXHeading",nil,"You said:"),ReplyFixture("AXStaticText",nil,b),
+                    ReplyFixture("AXHeading",nil,"ChatGPT said:"),ReplyFixture("AXStaticText",nil,"A lighthouse."),stop]
+        panel.childrenInChat = first + next
+        var late = watch
+        guard let sample = retained() else { check(false,"the previous verified turn is still mounted"); return }
+        check(sample.answer == "A violet kite." && sample.visibleMessages == ["A violet kite."] &&
+              !sample.stopControl && late.observe(sample,at:now.addingTimeInterval(580)) == nil,
+              "a new labelled turn bounds the pending answer without supplying its Stop button")
+        check(late.observe(sample,at:now.addingTimeInterval(582))?.replyTo == id1,
+              "two stable samples still complete a long-running answer after a follow-up")
+        panel.childrenInChat = [user,question,assistant,response] + next + [done]
+        check(retained()?.answer == nil,"a later user's completion buttons cannot finish an earlier update")
+        panel.childrenInChat = [user,ReplyFixture("AXStaticText",nil,a),assistant,response,done] + next
+        check(retained() == nil,"a lookalike previous prompt with a new node is ineligible")
+        panel.childrenInChat = first + next
+        question.raw = a + " Another question."
+        check(retained()?.answer == nil,"a recycled node with a longer prompt cannot satisfy a pending check")
+        question.raw = a
+        check(WorkConversation.retained(page:page,region:panel,before:watch.readBaseline,prompt:a,sawStop:false)?.answer == nil,
+              "without observed generation the check cannot step back from a later user turn")
+        check(WorkConversation.read(editor,window:host.identity,frame:frame,before:prior,prompt:a,sawStop:true).answer == nil,
+              "the ordinary reader cannot search a previous turn without an original panel")
+        panel.childrenInChat = [user,question] + next + [done]
+        check(retained()?.answer == nil,"the following response cannot be borrowed for an unanswered prompt")
+        panel.childrenInChat = first + next + next
+        check(retained()?.answer == nil,"live retry does not search through multiple later turns")
+        panel.childrenInChat = [q,reply]
+    }
     done.label = "Copy response"
     let otherQ = ReplyFixture("AXGroup")
     otherQ.childrenInChat = [ReplyFixture("AXStaticText",nil,a),qc]
@@ -5933,6 +6136,11 @@ private func audioFixture(_ format: AVAudioFormat, frames: Int) throws -> CMSamp
     let soft = weak.add(micNoise + faint + micNoise,at:now)
     check(soft.count == 1 && soft[0].recognitionSamples.max()! > 0.05 && soft[0].samples.max()! < 0.001,
           "faint speech survives and receives local gain only at recognition")
+    var onset = SpeechCuts(.microphone)
+    let softStart = [Float](repeating:0.00003,count:6400)
+    let leading = onset.add(softStart + tone + silence,at:now)
+    check(leading.count == 1 && leading[0].start == now && leading[0].samples.starts(with:softStart),
+          "retain a quiet first syllable up to half a second before normal microphone speech")
     var cuts = SpeechCuts(.safari)
     check(cuts.add(silence,at:now).isEmpty && cuts.finish() == nil,"silence never queues recognition")
     var clips = [SpeechClip]()
@@ -5980,6 +6188,28 @@ private func audioFixture(_ format: AVAudioFormat, frames: Int) throws -> CMSamp
     gate.hold(block(.safari,1.49))
     try check(gate.confirm(open,at:now.addingTimeInterval(1.8)).count == 2,
               "a continuous stream loses no packets across healthy control checks")
+    func opening(_ initial: MeetState, _ final: MeetState?, after delay: Double = 0.6) -> [SpeechClip] {
+        let session = AudioSession(.meet,client:.chrome)
+        var decoded = [SpeechClip]()
+        session.simulatedDecoder = { clip,done in decoded.append(clip); done(.success("First.")) }
+        session.receive(block(.microphone,-0.6))
+        session.armMeeting(initial,at:now)
+        session.receive(block(.microphone,-0.1))
+        session.receive(block(.microphone,0))
+        session.receive(block(.application,0))
+        check(decoded.isEmpty,"no speech submitted to the recognizer during setup")
+        let valid = session.confirmOpening(final,at:now.addingTimeInterval(delay))
+        check(valid == (final?.call == initial.call),"startup must confirm the original room")
+        session.finish()
+        return decoded
+    }
+    let early = opening(open,open)
+    check(early.count == 2 && early.allSatisfy { $0.start == now && $0.samples == tone },
+          "preserve the first verified half-second of both tracks, never pre-join audio")
+    check(opening(open,muted).map(\.track) == [.application] &&
+          opening(muted,open).map(\.track) == [.application],"opening packets respect mute and unmute")
+    check(opening(open,nil).isEmpty && opening(open,other).isEmpty &&
+          opening(open,open,after:1.6).isEmpty,"loss of controls, another room or a stale opening discard the buffer")
     let dual = AudioSession(.meet)
     dual.simulate(at:now,meeting:open)
     var completed = [AudioOrigin.Track]()
@@ -6007,7 +6237,8 @@ private func audioFixture(_ format: AVAudioFormat, frames: Int) throws -> CMSamp
     r.policy.vision = false; r.policy.slackWeb = false
     check(!r.mayStart,"empty scope cannot start")
     r.policy.manualAudio = true
-    check(r.mayStart && r.missingAccess.isEmpty,"audio-only project without opening input or prompting for writing permissions")
+    check(r.mayStart && r.simulatedPrompts.isEmpty && PermissionPlan().missing(policy:r.policy,access:false,screens:false).isEmpty,
+          "manual audio alone never requires a grant on install")
     r.confirmSetup()
     check(r.live && r.canTranscribe && r.audio == nil,"project start is not microphone consent")
     r.startAudio(.voice,consent:false)
@@ -6109,7 +6340,82 @@ private final class CallFixture: NSObject, CallNode {
     func url(_ key: String) -> URL? { address.flatMap(URL.init(string:)) }
 }
 
+@MainActor private func chromeTabSwitchChecks() {
+    step("Chrome tab switches, background mute state and exact room continuity")
+    let path = "/abc-defg-hij", url = "https://meet.google.com" + path
+    let open = MeetState(call:path,unmuted:true), muted = MeetState(call:path,unmuted:false)
+    let leave = CallFixture("AXButton","Leave call")
+    let mic = CallFixture("AXButton","Turn off microphone")
+    let page = CallFixture("AXWebArea",url:url,children:[mic,leave])
+    let other = CallFixture("AXWebArea",url:"https://example.org/",children:[
+        CallFixture("AXButton","Turn off microphone"),CallFixture("AXButton","Leave call")])
+    let window = CallFixture("AXWindow",children:[page])
+    var reader = CallWindows<CallFixture>(.chrome)
+    func follow() -> CallScan { reader.scan([window],following:path) }
+    check(reader.scan([window]) == .joined(open),"verify foreground before following a Chrome tab")
+    window.children = [other]
+    check(reader.scan([window]) == .none && follow() == .none,"a background page alone cannot start a session")
+    window.children = [page]
+    check(reader.scan([window]) == .joined(open),"foreground re-establishes the exact Meet page")
+    window.children = [other]
+    check(follow() == .joined(open),"the reader survives a different active tab even without AXDocument")
+    window.address = other.address
+    let replacement = CallFixture("AXButton","Turn on microphone")
+    page.children = [leave,replacement]
+    check(follow() == .joined(muted),"read the rebuilt mute control, ignoring buttons from the active site")
+    page.children = [replacement]
+    check(follow() == .none,"the old leave button no longer belongs to the page")
+    page.children = [replacement,leave]
+    check(follow() == .joined(muted),"a short toolbar rebuild can recover on the same page")
+    replacement.enabled = false
+    check(follow() == .none,"disabled background controls cannot authorize audio")
+    replacement.enabled = true
+    page.address = "https://meet.google.com/xyz-wxyz-xyz"
+    check(follow() == .none,"reject a different room behind the selected Chrome tab")
+    page.address = url
+    page.hidden = true
+    check(follow() == .none,"an explicitly hidden page with stale controls is insufficient")
+    page.hidden = false
+    page.children = [mic,leave]
+    let otherMeet = CallFixture("AXWindow",children:[CallFixture("AXWebArea",
+        url:"https://meet.google.com/def-ghij-klm",children:[mic,leave])])
+    check(reader.scan([window,otherMeet],following:path) == .multiple,"a second call cannot take over")
+    check(reader.scan([],following:path) == .none && follow() == .none,"closing the tracked window clears its anchor")
+    window.children = [page]; window.address = url
+    var safari = CallWindows<CallFixture>(.safari)
+    check(safari.scan([window]) == .joined(open),"verify Safari in the foreground")
+    window.children = [other]; window.address = other.address
+    check(safari.scan([window],following:path) == .none,"Chrome fallback never applies to Safari")
+
+    // Replay the tab switch for longer than the gap reported on Build 55.
+    window.children = [page]; window.address = url
+    let key = CallKey(app:.chrome,pid:101,call:path)
+    var trigger = CallTrigger()
+    let idleDelay = trigger.pollDelay
+    check(trigger.consider([key],ambiguous:false) == nil && trigger.pollDelay < idleDelay &&
+          trigger.consider([key],ambiguous:false) == key,"confirm a join promptly and still require two matching observations")
+    let session = AudioSession(.meet,client:.chrome,detected:key)
+    let now = Date()
+    session.simulate(at:now,meeting:reader.scan([window]).single)
+    var clips = [SpeechClip]()
+    session.simulatedDecoder = { clip,done in clips.append(clip); done(.success("Speech.")) }
+    let samples = [Float](repeating:0.1,count:4800)
+    for i in 0..<44 {
+        if i == 1 { window.children = [other]; window.address = other.address }
+        if i == 43 { window.children = [page]; window.address = url }
+        let time = now.addingTimeInterval(Double(i)*0.3)
+        session.receive(AudioBlock(track:.microphone,time:time,samples:samples))
+        session.receive(AudioBlock(track:.application,time:time,samples:samples))
+        session.confirmMeet(follow().single,at:time.addingTimeInterval(0.3))
+    }
+    session.finish()
+    check(clips.count == 2 && Set(clips.map(\.track)) == [.microphone,.application] &&
+          clips.allSatisfy { $0.samples.count == 44 * samples.count },
+          "a 12.6-second verified tab switch has no missing blocks on either track")
+}
+
 @MainActor private func automaticCallChecks(_ root: URL) async throws {
+    chromeTabSwitchChecks()
     step("Joined windows in Chrome and Safari, automatic calls, mute, interruptions and speaker groups")
     let path = "/abc-defg-hij", url = "https://meet.google.com" + path + "?authuser=1"
     let open = MeetState(call:path,unmuted:true), muted = MeetState(call:path,unmuted:false)
@@ -6162,7 +6468,14 @@ private final class CallFixture: NSObject, CallNode {
     r.policy = Options(["--prompts-only"]).policy
     r.policy.tools = []; r.policy.manualAudio = true
     check(r.policy.callApps.isEmpty && r.mayStart,"manual audio alone never opts into call detection")
+    r.selectCallApp(.zoom,on:true)
+    check(r.policy.callApps.isEmpty,"only Google Meet in Chrome and Safari can auto-start")
+    r.policy.automaticCalls = [.zoom,.brave,.chrome]
+    check(r.policy.callApps == [.chrome],"legacy experimental choices cannot trigger audio")
     r.selectCallApp(.chrome,on:true); r.selectCallApp(.safari,on:true)
+    check(r.missingAccess == [.accessibility,.screen] &&
+          PermissionPlan().next(policy:r.policy,access:true,screens:false,setup:true) == .screen,
+          "Meet alone schedules screen after device access even without Docs or app sources")
     check(!r.mayStart && r.accessChecklist == [.accessibility,.screen,.microphone],"automatic calls require ready inputs")
     let shared = try SetupFile.parse(SetupFile.data(name:"Call setup",policy:r.policy))
     check(shared.offered.manualAudio == true && shared.offered.callApps.isEmpty,"shared setup cannot enable automatic calls")
@@ -6273,7 +6586,7 @@ private final class CallFixture: NSObject, CallNode {
         let joined = MeetState(call:key.call,unmuted:true)
         r.detectCalls([key]); r.detectCalls([key])
         guard let call = r.audio else { check(false,"verified call should start"); continue }
-        call.simulate(at:time,meeting:joined)
+        call.armMeeting(joined,at:time)
         call.useTestEngine(folder)
         for offset in stride(from:0,to:samples.count,by:4800) {
             let t = time.addingTimeInterval(Double(offset)/16000)
@@ -6281,7 +6594,11 @@ private final class CallFixture: NSObject, CallNode {
             // Switch tracks at the pause. Attenuate the microphone by 40 dB.
             call.receive(AudioBlock(track:offset < 48000 ? client.track : .microphone,time:t,
                                    samples:offset < 48000 ? part : part.map { $0 * 0.01 }))
-            call.confirmMeet(joined,at:time.addingTimeInterval(Double(offset+4800)/16000))
+            let end = time.addingTimeInterval(Double(offset+4800)/16000)
+            // Start the real speech sample while the call is still connecting.
+            if offset == 9600 {
+                check(call.confirmOpening(joined,at:end),"verify the same room after the first 900 ms of speech")
+            } else if offset > 9600 { call.confirmMeet(joined,at:end) }
         }
         r.finishAudio()
         let deadline = Date().addingTimeInterval(25)
@@ -6289,7 +6606,7 @@ private final class CallFixture: NSObject, CallNode {
         check(r.audio == nil && r.entries.count >= 2 && r.included.isEmpty,"real recognizer drains, default exclusion applies")
         let playback = r.entries.reversed().filter { $0.audio?.track == client.track }.map(\.text).joined(separator:" ").lowercased()
         let mic = r.entries.reversed().filter { $0.audio?.track == .microphone }.map(\.text).joined(separator:" ").lowercased()
-        check(playback.contains("fellow americans") && mic.contains("your country") &&
+        check(playback.hasPrefix("and so") && playback.contains("fellow americans") && mic.contains("your country") &&
               !mic.contains("fellow americans") && !playback.contains("your country"),"recover distinct phrases in the correct tracks")
         check(r.entries.allSatisfy { $0.audio?.engine == .whisper && $0.audio?.session == call.id },"Whisper and session metadata survive")
         print("   Real speech · \(client.name) \(playback.debugDescription) · Mic \(mic.debugDescription) · \(String(format:"%.2f",Date().timeIntervalSince(time)))s")

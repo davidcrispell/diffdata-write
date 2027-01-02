@@ -39,7 +39,10 @@ struct Policy: Codable, Equatable {
     // calls are selected explicitly on this Mac, separately for each project.
     var manualAudio: Bool?
     var automaticCalls: Set<CallApp>?
-    var callApps: Set<CallApp> { manualAudio == true ? automaticCalls ?? [] : [] }
+    var callApps: Set<CallApp> {
+        manualAudio == true ? (automaticCalls ?? []).intersection(CallApp.automatic) : []
+    }
+    var requiresScreenAccess: Bool { needsScreen || !callApps.isEmpty }
     // Older projects did not authorize local session event files.
     var sessionEvents: Bool?
     // An absent choice in an existing project never opts it in.
@@ -90,16 +93,28 @@ struct Policy: Codable, Equatable {
 // The picker projects the existing two permissions. Opening setup or upgrading
 // a project with only agentReplies never grants visible ChatGPT access.
 extension Policy {
-    // Shared by the opt-in preset and the isolated developer check.
+    var hasFourClients: Bool {
+        chats && claudeDesktop && tools.isSuperset(of:[.claude,.codex])
+    }
+    var allCodingAgents: Bool { hasFourClients && readChatGPT }
+
+    // Change only the four coding clients. History is a separate choice.
+    mutating func setCodingAgents(_ on: Bool) {
+        apps[Self.claudeID] = on ? "Claude" : nil
+        apps[Self.codexID] = on ? Self.chatName : nil
+        if on { tools.formUnion([.claude,.codex]) }
+        else { tools.subtract([.claude,.codex]) }
+        sessionEvents = on ? true : nil
+        replyScope = on ? .withChatGPT : .off
+    }
+
     static var codingAgents: Policy {
         var policy = Policy()
-        policy.apps = [Self.claudeID:"Claude", Self.codexID:Self.chatName]
-        policy.tools = [.claude,.codex]
+        policy.apps = [:]
         policy.docs = false
         policy.vision = false
         policy.slackWeb = false
-        policy.sessionEvents = true
-        policy.replyScope = .withChatGPT
+        policy.setCodingAgents(true)
         return policy
     }
 

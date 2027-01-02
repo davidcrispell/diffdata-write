@@ -417,6 +417,7 @@ struct ChatScan {
     private var deadline = Date.distantPast
     private var before: ChatBaseline?
     private var submitted: String?
+    private var retainedBubble: AXUIElement?
     private var readingEarlier = false
     private var followedByUser = false
     private let trim = CharacterSet.whitespacesAndNewlines
@@ -505,6 +506,26 @@ struct ChatScan {
         }
         return true
     }
+    private mutating func appendSpeaker(_ kind: ChatPart) {
+        parts.append(kind)
+        guard case .user = kind, !readingEarlier else { return }
+        // A follow-up can land between the two reads needed to save an
+        // answer. Only the original, already verified panel can look one
+        // turn back. Discard the entire newer turn, including its controls.
+        if let retainedBubble, sawStop, !followedByUser,
+           !parts.contains(where:{ part in
+               if case let .text(_,node) = part { return CFEqual(node,retainedBubble) }
+               return false
+           }) {
+            parts.removeAll()
+            bubbles.removeAll()
+            discardedParts += 1
+            observedStop = false
+            followedByUser = true
+            return
+        }
+        stopped = true
+    }
     private mutating func visit<N: ChatElement>(_ node: N, depth: Int, inline: Bool) where N.Child == N {
         guard !stopped, failure == nil else { return }
         guard depth <= (readingEarlier ? 48 : 32), budget > 0, Date() < deadline,
@@ -553,8 +574,7 @@ struct ChatScan {
             let staticLabel = !inline && ["you said:","chatgpt said:","codex said:","claude responded:","claude said:"].contains(caption.lowercased())
             if heading || staticLabel, let (kind,body) = speaker(caption) {
                 text(body,id:node.identity,block:true)
-                parts.append(kind)
-                if case .user = kind, !readingEarlier { stopped = true }
+                appendSpeaker(kind)
                 return
             }
             if !value.isEmpty {
@@ -581,8 +601,7 @@ struct ChatScan {
         guard let children = descendants, !children.isEmpty else {
             if let (kind,body) = marked, !body.isEmpty {
                 text(body,id:node.identity,block:true)
-                parts.append(kind)
-                if case .user = kind, !readingEarlier { stopped = true }
+                appendSpeaker(kind)
             }
             return
         }
@@ -604,8 +623,7 @@ struct ChatScan {
             if !body.isEmpty && !parts[start...].contains(where:{ $0.body != nil }) {
                 text(body,id:node.identity,block:true)
             }
-            parts.append(kind)
-            if case .user = kind, !readingEarlier { stopped = true }
+            appendSpeaker(kind)
         }
     }
 
@@ -1039,10 +1057,11 @@ struct ChatScan {
     static func inspect<N: ChatElement>(_ roots: [N], page: AXUIElement, route: String?,
                                         before: ChatBaseline?, prompt: String?, deadline: Date,
                                         composerFinished: Bool = false, sawStop: Bool = false,
-                                        requireAnswerAction: Bool = false) -> DesktopReplySample where N.Child == N {
+                                        retainedBubble: AXUIElement? = nil) -> DesktopReplySample where N.Child == N {
         if let before, !before.matches(page,route:route) { return DesktopReplySample(.changed) }
         var scan = ChatScan()
         scan.before = before
+        scan.retainedBubble = retainedBubble
         if before?.workColumn == true { scan.submitted = prompt }
         scan.composerFinished = composerFinished
         scan.sawStop = sawStop
@@ -1062,15 +1081,26 @@ struct ChatScan {
         }
         guard let prompt else { return DesktopReplySample(.noPrompt) }
         var result = scan.match(prompt,route:route)
+        if scan.followedByUser {
+            // Never infer a completed answer from a new prompt alone. The
+            // original user node, exact text, both roles and trailing
+            // actions must all survive in the same mounted turn.
+            guard let retainedBubble, let anchor = result.user,
+                  CFEqual(anchor,retainedBubble), result.wholeUserBubble,
+                  scan.parts.contains(where:{ if case .user = $0 { return true }; return false }),
+                  scan.parts.contains(where:{ if case .assistant = $0 { return true }; return false })
+                  else { return DesktopReplySample(.noPrompt,route:route) }
+        }
         if before?.workColumn == true && result.wholeUserBubble && result.user != nil {
             result.visibleMessages = scan.publicMessages()
         }
         if before?.workColumn == true { result.layout = scan.layoutCodes(prompt) }
-        if requireAnswerAction, result.status == .checking {
-            // Without a composer we cannot see Stop. Only a response action
-            // after the last body text proves completion. Generic Copy does not.
+        if retainedBubble != nil, result.status == .checking {
+            // Without a composer we cannot see Stop. A generic Copy needs
+            // a second boundary from the next, separately labelled turn.
             let buttons = scan.parts.prefix { $0.body == nil }
-            if !buttons.contains(where:{ if case .finish = $0 { return true }; return false }) {
+            if !buttons.contains(where:{ if case .finish = $0 { return true }; return false }) &&
+               !(scan.followedByUser && buttons.contains(where:\.isCopy)) {
                 result.answer = nil
                 result.status = .noFinish
             }
@@ -1938,7 +1968,7 @@ enum WorkConversation {
                                  windowOnly:before.windowOnly,workColumn:true)
         var sample = ChatScan.inspect([slice],page:link.page,route:route,before:basis,prompt:prompt,
                                       deadline:Date().addingTimeInterval(0.75),sawStop:sawStop,
-                                      requireAnswerAction:true)
+                                      retainedBubble:link.bubble)
         guard sample.wholeUserBubble, let user = sample.user, CFEqual(user,link.bubble),
               page.pageURL == url else { return nil }
         sample.transcript = link

@@ -41,9 +41,10 @@ and app, confirm consent, then choose **Start transcription**.
 | Voice call | App audio and the Mac’s default mic on separate tracks | Screen & System Audio Recording, Microphone and Accessibility |
 | Mic only | Default mic only, independent of call mute buttons | Microphone |
 
-**Other call apps** offers experimental support for Meet in Edge, Brave,
-Arc and Firefox, and for Zoom, Teams, Slack, Discord, Signal and FaceTime.
-These require accessible English actions for mute and leave in one window.
+Other call apps are manual only. Check that the only automatic options are
+**Meet in Chrome** and **Meet in Safari**. Uncheck Google Docs and test
+a Meet-only setup. Confirm the checklist still offers device control,
+screen and system audio, and microphone access.
 Use manual app playback when the controls cannot be verified and only
 remote audio is needed.
 
@@ -53,8 +54,10 @@ The watcher looks for one call on two successive scans. For a browser
 it requires a top-level meet.google.com room plus the mic and leave
 buttons. A title, URL or active microphone by itself cannot trigger it.
 It can follow the selected tab in another window even while you work
-elsewhere. Switching tabs in that window or hiding controls may make
-the call unverifiable. Write drops audio across that gap. It can resume
+elsewhere. In Chrome, after joining, Write keeps an in-memory reference
+to that exact page. When another tab is selected, it looks for the room
+address and both current controls again on the original page. If Chrome
+stops exposing them, return to Meet. Write drops audio across that gap. It can resume
 in the same session within four seconds if the same call returns.
 A longer gap ends that session. A new verified call can start another.
 Manual call sessions end on loss of controls.
@@ -103,11 +106,20 @@ used in [Corder](https://github.com/halinskiy/Corder).
 - For playback, open `build/audio-engine/jfk.wav` in the browser you
   picked. Replay it after starting **App playback**. Expect only that app.
 
-## Build 54 checks
+## Build 56 checks
+
+In a solo Chrome Meet, wait for the mic indicator. Say “This is the first
+sentence.” Switch to another tab in the same window for 15 seconds, say a
+distinct sentence near the middle, then return and say a closing phrase.
+Check all three in Review. Repeat with the Meet microphone muted throughout
+the switch. No muted speech should appear. Test minimizing the window
+separately so a missing segment can be tied to the right action.
 
 Simulated accessibility trees cover the lobby, mute changes, hidden
-pages, background windows, unrelated sites, nested frames and competing
-calls. Public sample audio runs through both simulated browser routes,
+pages, background windows, a 12.6-second Chrome tab switch, rebuilt
+controls, unrelated sites, nested frames and competing calls. Startup tests
+cover soft speech and dropping samples across a change of mute or room.
+Public sample audio runs through both simulated browser routes,
 the microphone path, local Whisper, speaker labeling, review and JSONL.
 These checks do not exercise live browser accessibility or device routing.
 

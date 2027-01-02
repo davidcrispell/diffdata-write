@@ -38,7 +38,7 @@ The simulated day checks temporary storage, ordering, IDs, repeated content, pau
 
 ## Live four-source check
 
-For a regular project, use **Configure → Coding agents only** and review the selection before starting. Open **Agent transcripts** to see counts per client. Run two simultaneous CLI sessions with different questions and check that each stays in its own conversation. Pause, resume, and check that no message from the gap appears. The CLI session gets a new local conversation ID on resume.
+For a regular project, use **Configure → Coding agent transcripts** and review the selection before starting. Open **Agent transcripts** to see counts per client. Run two simultaneous CLI sessions with different questions and check that each stays in its own conversation. Pause, resume, and check that no message from the gap appears. The CLI session gets a new local conversation ID on resume.
 
 For an isolated check without changing the main project, use the developer app below.
 
@@ -57,11 +57,11 @@ After editing the recorder, `./Tests/build-agent-check --stage` can verify and p
 
 ## Agent replies
 
-In **Configure**, select the clients you use, then choose what to save under **Agent replies**. This choice starts at **Off** for each project, independently of **Select all**.
+In a fresh **Configure** screen, check that **Coding agent transcripts** is on. It covers Claude Code, Codex CLI and both desktop clients, including visible progress and replies. Earlier ChatGPT history should be off.
 
-- **Off** saves writing from selected sources without new replies.
-- **Codex & Claude** saves progress and replies from selected local coding sessions and open Claude chats. The label changes to **Local Codex** when only Codex is selected, or **On** when **Codex chats** is unselected.
-- **Include ChatGPT desktop** adds answers in the desktop app, including Work Mode and ordinary chats. Select **Codex chats** to show this option. You can choose it directly.
+1. Pick a writing source and both Meet browsers. Turn **Coding agent transcripts** off and back on. Verify those other sources stay selected.
+2. Clear all, then select only **Coding agent transcripts**. Verify the checklist asks only for device control. Confirm the four clients in **Agent transcripts** after starting.
+3. Open a narrower project or import a restricted setup. Verify no client or reply access has been added.
 
 Choose **Save and resume** for an existing project. The recording window shows whether ChatGPT desktop replies are on. Changing the scope, pausing, sleep and restarting can discard unfinished matches. Turning replies off leaves earlier records in place. In **Review writing**, deselect a reply to retain just the prompt, or use **Exclude replies** to deselect all saved replies. Excluding or deleting a prompt also excludes or deletes its reply.
 
@@ -76,11 +76,17 @@ Existing projects keep the scope they chose. On build 28, **Include agent replie
 
 ### Checking a visible answer
 
+1. Send a two-paragraph prompt in Codex desktop. Check **Agent transcripts → Other recorded exchanges** before a preview appears. The complete message should be visible as a draft.
+2. Switch away during generation, then return. If a reply arrives, check that the same row now has one answer. If the app no longer exposes the answer, pause and reopen the project. The draft should survive with **No linked reply** and its original export selection.
+3. Send a follow-up immediately after a long response finishes. If the same prompt and completed answer remain accessible with speaker labels, check the first turn for the original reply. The follow-up and its progress should stay separate.
+4. In both Codex and Claude desktop, type a paragraph, wait a few seconds and switch to Write. Check that neither review view shows this unfinished text. Return, replace a word in the middle, add a second paragraph and send. Both views should show one complete final prompt. Check the JSONL for the same text with no intermediate versions or isolated edits.
+5. In a separate test, clear the whole input by deletion. Expect the last complete draft marked unconfirmed. Pause with another draft still in the input. It should remain absent after a restart and export.
+
 While recording, send a fresh, non-sensitive prompt in ChatGPT desktop. **Test capture** is isolated from project capture and does not read replies. The same open chat can finish in the background. If its text is unavailable, return to the chat. After a few seconds, **Review writing** should show one **ChatGPT reply** with a preview of the linked prompt. **Add reply…** remains optional. A local session confirmation can replace a visible estimate while retaining the record ID and exclusion choice.
 
 Build 34 reads text through macOS Accessibility. It follows the composer that sent the prompt, including when an inline Question form takes focus. It checks the message column and the app's completion controls on each pass. It can still match a prompt above the viewport when the app keeps that message in the conversation's accessibility tree. If the chat was blank or unavailable before send, Write checks for the exact new prompt during generation. For a distinctive prompt that has not previously been captured, a witnessed Stop control can also establish freshness when the exact submitted message is first accessible after completion. A previously completed exchange with the same words cannot establish a match by itself.
 
-Sometimes the first observation already contains a single letter or digit. With visible ChatGPT replies enabled, Write can check a possible missing initial against a newly displayed user message. It requires recent input, a measured caret, several edits and a single insertion covering the remainder of the prompt. The saved insertion stays unchanged until the entire message and completed answer have matched twice. The corrected draft keeps its original ID and the export marks it with `initial_matched_on_screen` for review. It is still a draft with `submissionConfirmed` set to false.
+Sometimes the first observation already contains a single letter or digit. With visible ChatGPT replies enabled, Write can check a possible missing initial against a newly displayed user message. It requires recent input, a measured caret, several edits and a single insertion covering the remainder of the prompt. This candidate stays in memory until the entire message and completed answer have matched twice. Only the complete draft and its linked answer can then enter the project. The export flags the verified initial for review and leaves submission unconfirmed.
 
 An automatic match requires an observed composer clear, the exact sent text and a distinct answer. Write skips recognized work summaries and waits for completion controls or a transition from Stop to Send on a marked turn. It verifies the same answer at least 1.2 seconds apart. A Work conversation can be watched for up to an hour. Each Work prompt has its own pending watch. Switching apps, opening another window or temporarily switching conversations retains the watch. It checks the original open chat, including in the background, when macOS exposes the message text. A pause, deletion or restart ends the watch. If ChatGPT omits a message, hides its completion controls or changes the conversation, the reply can be missed.
 

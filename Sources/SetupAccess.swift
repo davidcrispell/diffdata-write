@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Speech
+import ScreenCaptureKit
 
 // This checklist describes the user's chosen preparation on this Mac.
 // Audio-only access is optional for writing and never enters the reinstall reset list.
@@ -21,9 +22,12 @@ struct SetupAccess: Equatable {
     var speech: State = .needed
     var whisper = true
 
-    static func requirements(_ policy: Policy, preparing: AudioMode, whisper: Bool) -> [Kind] {
-        let audio = policy.manualAudio == true
-        let preparing: AudioMode = policy.callApps.isEmpty ? preparing : .meet
+    // A nil preparation checks only required sources during an install.
+    // Manual playback and voice notes can wait for an explicit request.
+    static func requirements(_ policy: Policy, preparing selected: AudioMode?, whisper: Bool) -> [Kind] {
+        let automatic = !policy.callApps.isEmpty
+        let audio = policy.manualAudio == true && (automatic || selected != nil)
+        let preparing: AudioMode = automatic ? .meet : (selected ?? .voice)
         var steps = [Kind]()
         if policy.needsAccess || (audio && preparing == .meet) { steps.append(.accessibility) }
         if policy.needsScreen || (audio && preparing.usesApp) { steps.append(.screen) }
@@ -53,13 +57,19 @@ struct SetupAccess: Equatable {
         return result
     }
 
-    @MainActor static func request(_ kind: Kind) async {
+    @MainActor static func request(_ kind: Kind, retry: Bool = false) async {
         switch kind {
         case .accessibility:
             let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(options)
         case .screen:
-            _ = CGRequestScreenCaptureAccess()
+            if retry {
+                // Ask through the same framework as call audio if the initial
+                // system request left no entry. Never create a capture stream.
+                _ = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly:true)
+            } else {
+                _ = CGRequestScreenCaptureAccess()
+            }
         case .microphone:
             if AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
                 _ = await AVCaptureDevice.requestAccess(for:.audio)

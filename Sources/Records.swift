@@ -216,6 +216,11 @@ struct WritingRecord: Identifiable {
     }
     // Display separators are deliberately absent from exported evidence.
     var preview: String { fragments.joined(separator:"…") }
+    // A whole desktop composer that cleared is useful for review even if
+    // the app never exposed an answer. Clearing it does not prove a send.
+    var unpairedDesktopDraft: Bool {
+        first.method == .field && first.canHaveReply && turnId == nil
+    }
 
     private static func eligible(_ e: Entry) -> Bool {
         e.method == .field && e.edit == nil && (e.source == Policy.chatName || e.source == "Slack") &&
@@ -335,6 +340,14 @@ struct WritingRecord: Identifiable {
         let id: Key
         var turns: [ReviewGroup]
         var replyCount: Int { turns.filter{ $0.records.count > 1 }.count }
+        var draftCount: Int { turns.filter { $0.records.first?.unpairedDesktopDraft == true }.count }
+        var counts: String {
+            let drafts = draftCount, prompts = turns.count - drafts, replies = replyCount
+            var parts = ["\(prompts) " + (prompts == 1 ? "prompt" : "prompts"),
+                         "\(replies) " + (replies == 1 ? "reply" : "replies")]
+            if drafts > 0 { parts.append("\(drafts) " + (drafts == 1 ? "draft" : "drafts")) }
+            return parts.joined(separator:" · ")
+        }
         var label: String {
             guard case .chat = id, let first = turns.first?.records.first else { return "Other recorded exchanges" }
             let text = first.preview.split(whereSeparator:\.isWhitespace).joined(separator:" ")
@@ -351,7 +364,7 @@ struct WritingRecord: Identifiable {
         for prompt in newestFirst where prompt.first.canHaveReply {
             let reply = answers[prompt.id]
             let chat = prompt.first.conversationId ?? reply?.first.conversationId
-            guard chat != nil || reply != nil || pending.contains(prompt.id) else { continue }
+            guard chat != nil || reply != nil || pending.contains(prompt.id) || prompt.unpairedDesktopDraft else { continue }
             let key = chat.map(Transcript.Key.chat) ?? .unlinked
             if index[key] == nil {
                 index[key] = chats.count

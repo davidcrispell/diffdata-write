@@ -135,22 +135,25 @@ struct PermissionPlan {
         var service: String { self == .screen ? "ScreenCapture" : "Accessibility" }
         var title: String { self == .screen ? "Screen Recording" : "Accessibility" }
         var resetArguments: [String] { ["reset",service,"org.diffdata.write"] }
+        func requestKey(identity: String) -> String { "WriteSetup." + identity + "." + rawValue }
     }
     var requested = Set<Step>()
-    func missing(policy: Policy, access: Bool, screens: Bool) -> [Step] {
+    func missing(policy: Policy, access: Bool, screens: Bool, preparing: AudioMode? = nil) -> [Step] {
         Step.allCases.filter {
-            canRequest($0,policy:policy,access:access,screens:screens,automatic:false)
+            canRequest($0,policy:policy,access:access,screens:screens,automatic:false,preparing:preparing)
         }
     }
-    func canRequest(_ step: Step, policy: Policy, access: Bool, screens: Bool, automatic: Bool) -> Bool {
-        guard policy.needsAccess, !automatic || !requested.contains(step) else { return false }
+    func canRequest(_ step: Step, policy: Policy, access: Bool, screens: Bool,
+                    automatic: Bool, preparing: AudioMode? = nil) -> Bool {
+        guard !automatic || !requested.contains(step) else { return false }
+        let needs = SetupAccess.requirements(policy,preparing:preparing,whisper:true)
         switch step {
-        case .accessibility: return !access
-        case .screen: return policy.needsScreen && !screens && (!automatic || access)
+        case .accessibility: return needs.contains(.accessibility) && !access
+        case .screen: return needs.contains(.screen) && !screens && (!automatic || access || !needs.contains(.accessibility))
         }
     }
     func next(policy: Policy, access: Bool, screens: Bool, setup: Bool) -> Step? {
-        guard setup, policy.needsAccess else { return nil }
+        guard setup else { return nil }
         return Step.allCases.first {
             canRequest($0,policy:policy,access:access,screens:screens,automatic:true)
         }
@@ -173,6 +176,7 @@ struct PendingSetup: Codable, Equatable {
     var setupFile: SetupFile? = nil
     var audioPreparation: String? = nil
     var remainingPermissions: [SetupAccess.Kind]? = nil
+    var reviewedAgentGroup: Bool? = nil
 }
 
 extension ProjectStore {

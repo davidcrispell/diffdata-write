@@ -363,8 +363,8 @@ struct FieldDraft {
             firstLetter = letter
         } else { firstLetter = nil }
     }
-    // This is a hypothesis for the opted-in reply matcher only. The ordinary
-    // draft, checkpoints and export still contain strictly the inserted span.
+    // This is a hypothesis for the opted-in reply matcher only. An
+    // insertion on its own is never a finalized desktop agent prompt.
     func candidateForVisibleMatch(_ saved: Entry) -> Entry? {
         guard saved.id == id, saved.source == Policy.chatName,
               saved.method == .field, saved.edit?.basis == .insertion, saved.edit?.end == .cleared,
@@ -616,6 +616,25 @@ struct FieldDraft {
               intact >= min(4,min(a.count,b.count)) ||
                 (intact > 0 && oldEnd-prefix <= 2 && newEnd-prefix <= 3) else { return nil }
         return result
+    }
+
+    // A delayed activity signal must not split an existing prompt in two.
+    // Require a real edit to an already observed, fully owned composer.
+    // Pre-existing text and unrelated replacements cannot start one here.
+    func continuesPrompt(_ raw: Snapshot) -> Bool {
+        guard basis.wholeComposer, start != nil, !blocked, old.valid, raw.valid,
+              !raw.inferredCaret, raw.selection.length == 0, raw.emptyMarker == nil,
+              !matches(raw) else { return false }
+        if measuredChange(raw,allowLag:true) != nil || interiorPaste(raw) { return true }
+        let a = old.value.utf16, b = raw.removingMarker(marker).value.utf16
+        let prefix = a.commonPrefixCount(with:b)
+        let suffix = a.dropFirst(prefix).reversed().commonPrefixCount(with:b.dropFirst(prefix).reversed())
+        // Clicking elsewhere and editing between polls can move both ends
+        // of the selection. Keep the entire later value if the unchanged
+        // text anchors that edit at the newly observed caret.
+        let unchanged = prefix + suffix
+        return unchanged >= 12 && a.count - unchanged <= max(32,a.count/2) &&
+            (prefix...(b.count-suffix)).contains(raw.selection.location)
     }
 
     // AX can report a paired value and selection change before the system's

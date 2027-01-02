@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -187,7 +188,7 @@ final class Recorder: ObservableObject {
     // submitted prompt independently of the editor that currently has focus.
     private var windowWatches = [UUID:DesktopReplyWatch]()
     private var windowReads = [UUID:Date]()
-    private var latestDesktopPrompt: UUID?
+    private(set) var latestDesktopPrompt: UUID?
     private var latestLayout: [String]?
     private var replyEpoch = UUID()
     private var removedReplyParents = Set<UUID>()
@@ -204,9 +205,12 @@ final class Recorder: ObservableObject {
     private var field: FieldDraft?
     private var fieldID: FieldID?
     private var composerRetry: ComposerRetry?
-    // Keep only already saved, whole drafts over a brief app switch.
-    // Never carry a preexisting field baseline or infer edits made out of focus.
+    // Only whole drafts can survive a brief app switch. Agent drafts stay
+    // in memory until a clear. Never infer edits made out of focus.
     private var returnDrafts = [String:(FieldID,FieldDraft)]()
+    private func finalPromptOnly(_ key: FieldID) -> Bool {
+        !diagnosticMode && store != nil && (key.context == Policy.codexID || key.context == Policy.claudeID)
+    }
     private var fieldSeen = Date.distantPast
     private var missedField = false
     private var dirty = false
@@ -247,16 +251,21 @@ final class Recorder: ObservableObject {
     @Published private(set) var changedIdentity = false
     @Published private(set) var refreshWarning: String?
     private static let repairKey = "PendingDocsAndCodexSetup"
+    // Two local builds can share a version but have different ad hoc signatures.
+    // A request by the other executable must not suppress this one's first prompt.
+    private static let permissionIdentity: String = {
+        guard let url = Bundle.main.executableURL,
+              let data = try? Data(contentsOf:url,options:.mappedIfSafe) else { return UUID().uuidString }
+        return SHA256.hash(data:data).prefix(16).map { String(format:"%02x",$0) }.joined()
+    }()
     private static func requestKey(_ step: PermissionPlan.Step) -> String {
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "51"
-        return "WriteSetup." + build + "." + step.rawValue
+        step.requestKey(identity:permissionIdentity)
     }
     private var autoStart: Bool
     private let simulated: Bool
     private let fixturePath: URL?
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var activationObserver: (NotificationCenter, NSObjectProtocol)?
-
 
     // A disposable live test can isolate its project without substituting
     // fixtures for the client-managed input paths.
@@ -322,6 +331,17 @@ final class Recorder: ObservableObject {
                 configuring = true; restoreLive = false; autoStart = false; quietLaunch = false
                 repairSetup = draft.requireGrants
             }
+            // Offer the group in the interactive wizard only. A first-run
+            // draft from before the checkbox can carry over the four checked
+            // clients. Never broaden a saved project or a restricted setup.
+            if project == nil, setupFile == nil, !options.diagnose, !options.overrides,
+               !options.record, !options.fixSources, !options.permissionSetup, !pending,
+               options.configURL == nil, options.error == nil,
+               (draft == nil && policy == Policy()) ||
+               (options.installation && draft != nil && draft?.reviewedAgentGroup != true &&
+                policy.hasFourClients && policy.agentReplies == nil && policy.visibleChatGPT == nil) {
+                policy.setCodingAgents(true)
+            }
             if options.diagnose {
                 let selected = TestSource.allCases.first { $0.policy == self.policy } ?? .codex
                 diagnosticSource = selected
@@ -342,7 +362,8 @@ final class Recorder: ObservableObject {
             }
             // Let people import a file and narrow sources before the first
             // permission prompt. Diagnostics and explicit repairs stay guided.
-            requestOnInstall = (options.diagnose || repairSetup || draft?.requestOnInstall == true)
+            requestOnInstall = (options.diagnose || options.permissionSetup || options.fixSources ||
+                (pending && draft == nil) || draft?.requestOnInstall == true)
                 && !options.promptsOnly && options.error == nil && setupFile == nil
                 && permissionQueue.isEmpty
             // Deliberately never put this in PendingSetup or UserDefaults.
@@ -353,7 +374,7 @@ final class Recorder: ObservableObject {
             // A chat-only setup hasn't checked Screen Recording yet. Remember
             // this across an Accessibility restart, without scheduling any
             // reset on reopen or when a source is already selected.
-            checkScreenOnSelection = !policy.needsScreen && configuring && !options.promptsOnly &&
+            checkScreenOnSelection = !policy.requiresScreenAccess && configuring && !options.promptsOnly &&
                 !options.permissionSetup && !options.record && options.error == nil &&
                 (refreshOnInstall || (!options.installation && draft?.screenNotSelectedAtReinstall == true))
             changedIdentity = !options.permissionSetup && !options.promptsOnly && options.error == nil &&
@@ -429,7 +450,7 @@ final class Recorder: ObservableObject {
         permissionQueue.isEmpty && (setupFile.map { $0.allows(policy) && approvedSetup } ?? true)
     }
     var missingAccess: [PermissionPlan.Step] {
-        grants.missing(policy:policy,access:access,screens:screens)
+        grants.missing(policy:policy,access:access,screens:screens,preparing:audioPreparation)
     }
     var showRecovery: Bool {
         !missingAccess.isEmpty && (changedIdentity || refreshWarning != nil ||
@@ -593,7 +614,7 @@ final class Recorder: ObservableObject {
     private var enabledCalls: Set<CallApp> {
         guard live, !configuring, !diagnosticMode, let project, project.mode == .live,
               project.setupFile?.focus != true else { return [] }
-        return project.policy.callApps.intersection(CallApp.automatic)
+        return project.policy.callApps
     }
 
     // This runs independently of the typing timer. Slow browser AX requests
@@ -629,7 +650,7 @@ final class Recorder: ObservableObject {
                                 }
                             }
                             readers = active
-                            self.detectCalls(found,ambiguous:ambiguous)
+                            self.detectCalls(found,ambiguous:ambiguous,readers:active)
                         } else {
                             self.callTrigger.resetCandidate()
                             self.callStatus = "Automatic calls need access. Open Configure to check permissions."
@@ -639,12 +660,13 @@ final class Recorder: ObservableObject {
                         self.callTrigger.resetCandidate()
                     }
                 } else { return }
-                do { try await Task.sleep(for:.milliseconds(950)) } catch { return }
+                let delay = self?.callTrigger.pollDelay ?? .milliseconds(950)
+                do { try await Task.sleep(for:delay) } catch { return }
             }
         }
     }
 
-    func detectCalls(_ found: [CallKey], ambiguous: Bool = false) {
+    func detectCalls(_ found: [CallKey], ambiguous: Bool = false, readers: [pid_t:CallReader] = [:]) {
         let approved = enabledCalls
         guard !approved.isEmpty, canTranscribe, !showingAudioSetup, pendingAccess.isEmpty,
               found.allSatisfy({ approved.contains($0.app) && $0.pid > 0 }) else {
@@ -662,7 +684,8 @@ final class Recorder: ObservableObject {
         }
         if callStatus != message { callStatus = message }
         if let start {
-            beginAudio(.meet,client:start.app,detected:start)
+            // Keep the exact page we just verified, even if Chrome changes tabs during setup.
+            beginAudio(.meet,client:start.app,detected:start,reader:readers[start.pid])
         }
     }
 
@@ -675,10 +698,10 @@ final class Recorder: ObservableObject {
         guard canTranscribe, consent else { return }
         beginAudio(mode,client:client,detected:nil)
     }
-    private func beginAudio(_ mode: AudioMode, client: CallApp, detected: CallKey?) {
+    private func beginAudio(_ mode: AudioMode, client: CallApp, detected: CallKey?, reader: CallReader? = nil) {
         guard canTranscribe, let projectID = project?.id else { return }
         callTrigger.resetCandidate()
-        let session = AudioSession(mode,client:client,detected:detected)
+        let session = AudioSession(mode,client:client,detected:detected,reader:reader)
         audio = session
         audioStatus = nil
         audioPreview = nil
@@ -798,8 +821,8 @@ final class Recorder: ObservableObject {
             loginWarning = "Open at login is off in System Settings. Reopen the app after a restart."
         }
         if configuring && !autoStart && store != nil && error == nil {
-            if requestOnInstall && policy.needsAccess && !saveSetup() { return }
-            let steps = missingAccess
+            let steps = grants.missing(policy:policy,access:access,screens:screens)
+            if requestOnInstall && !steps.isEmpty && !saveSetup() { return }
             if refreshOnInstall && !steps.isEmpty {
                 scheduleInstallRefresh(steps)
             } else {
@@ -939,7 +962,7 @@ final class Recorder: ObservableObject {
             if setupFile != nil { _ = saveSetup() }
         }
         refreshPermissions()
-        guard checkScreenOnSelection, configuring, policy.needsScreen, !live, !refreshingAccess,
+        guard checkScreenOnSelection, configuring, policy.requiresScreenAccess, !live, !refreshingAccess,
               !restarting, !requesting, error == nil else { return }
         checkScreenOnSelection = false
         requestOnInstall = true
@@ -958,7 +981,12 @@ final class Recorder: ObservableObject {
         }
     }
     func configure() {
-        if mode == .finished { policy.automaticCalls = nil; policy.replyScope = .off; setupFile = nil }
+        if mode == .finished {
+            policy.automaticCalls = nil
+            policy.earlierChatGPT = nil
+            policy.setCodingAgents(true)
+            setupFile = nil
+        }
         approvedSetup = false
         resumeOnCancel = live
         if mode == .live { pause() }
@@ -1345,7 +1373,8 @@ final class Recorder: ObservableObject {
                                                testKind:diagnosticMode ? testKind : nil,
                                                setupFile:setupFile,
                                                audioPreparation:policy.manualAudio == true ? audioPreparation.rawValue : nil,
-                                               remainingPermissions:permissionQueue.isEmpty ? nil : permissionQueue))
+                                               remainingPermissions:permissionQueue.isEmpty ? nil : permissionQueue,
+                                               reviewedAgentGroup:true))
             return true
         } catch {
             self.error = "Couldn’t save setup. Check the project folder and try again."
@@ -1356,7 +1385,7 @@ final class Recorder: ObservableObject {
         guard configuring && !requesting && !restarting && !refreshingAccess else { return }
         refreshPermissions()
         let step: PermissionPlan.Step = screen ? .screen : .accessibility
-        guard grants.canRequest(step,policy:policy,access:access,screens:screens,automatic:automatic) else { return }
+        guard grants.canRequest(step,policy:policy,access:access,screens:screens,automatic:automatic,preparing:automatic ? nil : audioPreparation) else { return }
         requestPermission(screen ? .screen : .accessibility,guided:automatic)
     }
     // Manual recovery stays available if a reinstall could not repair access.
@@ -1412,6 +1441,12 @@ final class Recorder: ObservableObject {
             return
         }
         changedIdentity = false
+        // An explicit repair can also target optional playback or Meet
+        // preparation. Only resume the steps the user actually selected.
+        if !refreshingAccess {
+            permissionQueue = steps.compactMap { SetupAccess.Kind(rawValue:$0.rawValue) }
+            requestOnInstall = false
+        }
         guard saveSetup() else {
             restarting = false
             if !refreshingAccess { runSetupChecks() }
@@ -1706,9 +1741,16 @@ final class Recorder: ObservableObject {
             noteReply(.changed,source:source)
         }
         watches[source] = nil
-        guard reason == .cleared || redraw != nil, !interrupted,
-              var saved = entries.first(where:{ $0.id == draft.id }), saved.method == .field,
-              !excluded.contains(saved.id) else { return }
+        guard reason == .cleared || redraw != nil, !interrupted, !excluded.contains(draft.id) else { return }
+        let recorded = entries.first(where:{ $0.id == draft.id })
+        // A provisional insertion or a Claude page transition is never a
+        // project record. Keep a candidate just for the exact reply matcher.
+        var candidate = recorded
+        if recorded == nil, finalPromptOnly(key), redraw != nil || draft.basis == .insertion {
+            candidate = draft.entry
+            candidate?.edit?.end = redraw != nil ? .focus : .cleared
+        }
+        guard var saved = candidate, saved.method == .field else { return }
         if redraw != nil {
             // Keep the actual checkpoint unsent until a live, matching turn
             // and stable answer have both been verified on the original page.
@@ -1899,7 +1941,12 @@ final class Recorder: ObservableObject {
                 windowWatches[expected] = nil
                 windowReads[expected] = nil
             } else { watches[source] = nil }
-            if watch.before.isClaudeRedraw {
+            if finalPromptOnly(key) && (watch.before.isClaudeRedraw || watch.prompt.edit?.verifiedInsertion == true) {
+                // A matching whole bubble and a stable, completed answer are
+                // the first occasion to persist this previously partial turn.
+                guard watch.prompt.canHaveReply, !entries.contains(where:{ $0.id == expected || $0.replyTo == expected }),
+                      save(watch.prompt,delayed:true) == expected else { noteReply(.unsaved,source:source); return }
+            } else if watch.before.isClaudeRedraw {
                 var original = watch.prompt
                 original.edit?.end = .focus
                 guard entries.first(where:{ $0.id == expected }) == original,
@@ -2119,8 +2166,9 @@ final class Recorder: ObservableObject {
     }
 
     func pendingChatStatus(_ id: UUID) -> String? {
-        guard live, policy.readChatGPT, let watch = windowWatches[id] ?? watches[Policy.chatName],
-              watch.prompt.id == id, !excluded.contains(id) else { return nil }
+        guard let watch = windowWatches[id] ?? watches.values.first(where:{ $0.prompt.id == id }),
+              replySource(watch.key) == watch.prompt.source, !excluded.contains(id),
+              !removedReplyParents.contains(id) else { return nil }
         if watch.before.workColumn && [.left,.disconnected,.notFocused].contains(watch.status) {
             return "Waiting for this chat to reopen"
         }
@@ -2159,7 +2207,8 @@ final class Recorder: ObservableObject {
             // Both the editor value and its real selection can move before
             // macOS updates its coarse activity age. Count this once, only
             // on the identical focused editor and an exact caret-bound edit.
-            let notified = !newField && !missedField && composerRetry == nil &&
+            let continuous = !newField && !missedField && composerRetry == nil
+            let notified = continuous &&
                 (0...1.55).contains(snap.activityAge ?? .infinity) &&
                 field?.matchesNotifiedEdit(snap) == true &&
                 composerObserver.consumePair(for:key,since:fieldSeen,at:now)
@@ -2259,7 +2308,8 @@ final class Recorder: ObservableObject {
                     finishField(redraw:redraw)
                     if let (previous, draft) = returnDrafts.removeValue(forKey:source) {
                         let age = now.timeIntervalSince(draft.last ?? .distantPast)
-                        if !(0...returnLimit(source)).contains(age) || excluded.contains(draft.id) || !hasCheckpoint(draft.id) {
+                        if !(0...returnLimit(source)).contains(age) || excluded.contains(draft.id) ||
+                            (!finalPromptOnly(previous) && !hasCheckpoint(draft.id)) {
                             draftReturn = .unavailable
                         } else if !draft.matches(snap) {
                             draftReturn = .changedText
@@ -2296,7 +2346,11 @@ final class Recorder: ObservableObject {
             fieldSeen = now
             if carried { outcome = .same }
             let before = trace?.kind == .free && !replacement ? field?.old.value : nil
-            let result = field?.observe(snap,recentActivity:recent,now:now,confirmedReplacement:replacement)
+            // The activity clock can lag a caret jump or an inline paste.
+            // A continuous whole prompt already has an observed start.
+            let continuedPrompt = !recent && continuous && finalPromptOnly(key) &&
+                field?.continuesPrompt(snap) == true
+            let result = field?.observe(snap,recentActivity:recent || continuedPrompt,now:now,confirmedReplacement:replacement)
             switch result {
             case .rejected:
                 let reason: EditSummary.Interruption = !snap.valid ? .range :
@@ -2403,6 +2457,10 @@ final class Recorder: ObservableObject {
         }
     }
     #if TESTING
+    func simulateFieldCheckpoint() {
+        precondition(simulated)
+        persistField()
+    }
     func simulateFrame(_ frame: DocFrame, recognize: @escaping @Sendable (DocFrame) -> Page?) {
         precondition(simulated)
         guard live, let stream = document else { return }
@@ -2475,6 +2533,16 @@ final class Recorder: ObservableObject {
         return entries.contains { $0.id == id && $0.method == .field }
     }
     private func persistField(_ reason: EditSummary.End = .editing, interruption: EditSummary.Interruption? = nil) {
+        if let key = fieldID, finalPromptOnly(key) {
+            dirty = false
+            // Idle, blur, a failed read, pause and export are not submission
+            // boundaries. Never checkpoint, join or export individual edits.
+            guard reason == .cleared, interruption == nil, var prompt = field?.entry,
+                  prompt.edit?.basis.wholeComposer == true else { return }
+            prompt.edit?.end = .cleared
+            if prompt.canHaveReply { save(prompt) }
+            return
+        }
         guard let draft = field, dirty || (reason != .editing && hasCheckpoint(draft.id)) else { return }
         dirty = false
         checkpointAt = Date()
@@ -2752,9 +2820,11 @@ extension Recorder {
         mayEditSetup && (setupFile?.allows(.codingAgents) ?? true)
     }
 
-    func chooseCodingAgents() {
+    func selectCodingAgents(_ on: Bool) {
         guard canChooseCodingAgents else { return }
-        policy = .codingAgents
+        policy.setCodingAgents(on)
+        permissionQueue = []
+        _ = saveSetup()
     }
 
     @discardableResult
@@ -2857,6 +2927,7 @@ extension Recorder {
 
     func stopPermissionGuide() {
         guard mayEditSetup else { return }
+        requestOnInstall = false
         permissionQueue = []
         _ = saveSetup()
     }
@@ -2903,7 +2974,7 @@ extension Recorder {
             guard let self else { return }
             defer { self.requesting = false }
             guard self.configuring, !self.live, !self.interrupted, self.accessChecklist.contains(kind) else { return }
-            if state == .needed { await SetupAccess.request(kind) }
+            if state == .needed { await SetupAccess.request(kind,retry:retry && !guided) }
             self.refreshPermissions()
             if self.configuring && !guided && (retry || state == .denied) && self.accessState(kind) != .available,
                let pane = URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_" + kind.pane) {

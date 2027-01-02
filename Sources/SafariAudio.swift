@@ -269,7 +269,7 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
     var finishing: Bool { phase == .finishing }
     private(set) var failed = false
 
-    init(_ mode: AudioMode, client: CallApp = .safari, detected: CallKey? = nil) {
+    init(_ mode: AudioMode, client: CallApp = .safari, detected: CallKey? = nil, reader: CallReader? = nil) {
         self.mode = mode
         self.client = client
         self.playbackCuts = SpeechCuts(client.track)
@@ -278,6 +278,7 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
         #endif
         self.automatic = detected != nil
         self.callKey = detected
+        self.reader = reader
     }
     private struct CallChanged: Error {}
     func start() {
@@ -305,7 +306,7 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
                 guard automatic ? AXIsProcessTrusted() : AXIsProcessTrustedWithOptions(options) else {
                     throw AudioIssue("Allow Accessibility to check call controls.")
                 }
-                reader = CallReader(client,pid:app.processIdentifier)
+                if reader == nil { reader = CallReader(client,pid:app.processIdentifier) }
             }
             guard CGPreflightScreenCaptureAccess() || (!automatic && CGRequestScreenCaptureAccess()) else {
                 throw AudioIssue("Allow Screen & System Audio Recording for DiffData Write. Reopen if requested, then start again.")
@@ -330,6 +331,22 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
             }
         }
         input = source
+        if let reader, let target {
+            let initial = await reader.read(following:callKey?.call).single
+            try Task.checkCancellation()
+            guard let initial, callKey == nil || callKey?.call == initial.call else {
+                if automatic { throw CallChanged() }
+                throw AudioIssue("Couldn’t verify one joined call in \(client.name). Show its English mute and leave buttons, or use App playback without the mic.")
+            }
+            callKey = CallKey(app:client,pid:target.processIdentifier,call:initial.call)
+            armMeeting(initial,at:Date())
+        }
+        // ScreenCaptureKit can take time to connect. Hold early mic packets
+        // only after verifying the join, and recheck mute before using any.
+        if mode.usesMic {
+            try await source.startMicrophone()
+            if Task.isCancelled { source.stopMicrophone(); throw CancellationError() }
+        }
         if let target {
             changed?("Connecting to \(client.name) audio…")
             let content = try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:false)
@@ -337,16 +354,6 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
             guard let app = content.applications.first(where:{
                 $0.bundleIdentifier == client.bundleID && $0.processID == target.processIdentifier
             }), let display = content.displays.first else { throw AudioIssue("No audio source found. Open a \(client.name) window and retry.") }
-            if let reader {
-                let initial = await reader.read().single
-                try Task.checkCancellation()
-                guard let initial, callKey == nil || callKey?.call == initial.call else {
-                    if automatic { throw CallChanged() }
-                    throw AudioIssue("Couldn’t verify one joined call in \(client.name). Show its English mute and leave buttons, or use App playback without the mic.")
-                }
-                callKey = CallKey(app:client,pid:target.processIdentifier,call:initial.call)
-                gate = MeetGate(initial,at:Date())
-            }
             // This is an allowlist. Never fall back to whole-system audio.
             // Register only audio output. No screen buffers or file recorder.
             let filter = SCContentFilter(display:display,including:[app],exceptingWindows:[])
@@ -363,25 +370,38 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
             try await capture.startCapture()
             if Task.isCancelled { try? await capture.stopCapture(); throw CancellationError() }
         }
-        if mode.usesMic {
-            try await source.startMicrophone()
-            if Task.isCancelled { source.stopMicrophone(); throw CancellationError() }
-        }
         if let reader {
-            let state = await reader.read().single
+            let state = await reader.read(following:callKey?.call).single
             try Task.checkCancellation()
-            guard let state, let gate, gate.sameCall(state) else {
+            guard confirmOpening(state,at:Date()) else {
                 if automatic { throw CallChanged() }
                 throw AudioIssue("The call changed during setup. Start again.")
             }
-            self.gate = MeetGate(state,at:Date())
+        } else {
+            began = Date()
+            phase = .listening
         }
         listen()
     }
 
-    private func listen() {
-        began = Date()
+    func armMeeting(_ initial: MeetState, at time: Date) {
+        guard phase == .preparing, mode == .meet else { return }
+        began = time
+        gate = MeetGate(initial,at:time)
+    }
+
+    func confirmOpening(_ next: MeetState?, at time: Date) -> Bool {
+        guard phase == .preparing, let next, gate?.sameCall(next) == true else { return false }
+        // Respect the normal 1.5-second verification limit even on a cold start.
+        // If it elapsed, discard the initial batch and begin at this fresh check.
+        let opening = try? gate?.confirm(next,at:time)
+        if opening == nil { armMeeting(next,at:time) }
         phase = .listening
+        for block in opening ?? [] { accept(block) }
+        return true
+    }
+
+    private func listen() {
         update()
         monitor = Task { [weak self] in
             while let self, !Task.isCancelled, phase == .listening {
@@ -394,7 +414,7 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
                         cancel("Call access is unavailable. Audio stopped.")
                         return
                     }
-                    let next = await reader.read().single
+                    let next = await reader.read(following:callKey?.call).single
                     guard phase == .listening else { return }
                     confirmMeet(next,at:Date())
                 }
@@ -412,7 +432,12 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
     }
 
     func receive(_ block: AudioBlock) {
-        guard phase == .listening, mode.accepts(block.track,app:client), block.time >= began else { return }
+        guard mode.accepts(block.track,app:client), block.time >= began else { return }
+        if phase == .preparing {
+            gate?.hold(block)
+            return
+        }
+        guard phase == .listening else { return }
         lastBlock[block.track] = block.time
         if mode == .meet { gate?.hold(block) } else { accept(block) }
     }
@@ -516,7 +541,9 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
     private func update() {
         guard phase == .listening else { return }
         if lostControls != nil {
-            changed?("Waiting for call controls. Discarding unverified audio…")
+            changed?(client == .chrome
+                ? "Transcription paused. Return to the Meet tab so Write can check mute and leave."
+                : "Waiting for call controls. Discarding unverified audio…")
             return
         }
         func level(_ track: AudioOrigin.Track) -> String {
@@ -560,8 +587,9 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
         if let finalReader, var finalGate {
             // Stop the devices first. Only release the last buffered interval
             // if the same app still confirms the call and mute state at Finish.
+            let room = callKey?.call
             monitor = Task { [weak self] in
-                let next = await finalReader.read().single
+                let next = await finalReader.read(following:room).single
                 guard let self, phase == .finishing, !Task.isCancelled else { return }
                 if let blocks = try? finalGate.confirm(next,at:Date()) {
                     for block in blocks { accept(block) }

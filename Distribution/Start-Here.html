@@ -42,8 +42,9 @@ details p{margin-top:9px}footer{padding-top:19px}svg{color:var(--teal)}.fine{fon
 <section><span class="n">02</span><div>
 <h2>Choose your sources</h2>
 <p><strong>Google Docs OCR, Apple Notes, Pages, and TextEdit are experimental.</strong> Write may miss edits or split a passage across records. Compare the capture with the original before exporting.</p>
-<p>For a first test, select <strong>Coding agents only</strong>. This selects Claude Code and Codex CLI in every project folder, plus Claude and ChatGPT/Codex desktop. Deselect anything you want to keep private. Desktop capture can include unsent drafts. Leave earlier chat history off for a new-messages-only test.</p>
-<p>Choose <strong>Set up permissions…</strong> if shown, then <strong>Start project</strong> or <strong>Save and resume</strong>. The desktop readers need Accessibility. For CLI-only capture, deselect both desktops.</p>
+<p>New projects start with <strong>Coding agent transcripts</strong> checked. This includes new prompts, visible progress and replies from Claude Code, Codex CLI, Claude desktop and Codex desktop. Write saves the last whole desktop draft when the input clears. Deleting a draft also clears the input. Earlier ChatGPT history is a separate choice and starts off.</p>
+<p>Review the sources and choose <strong>Set up permissions…</strong> if shown. Approve each request in macOS and return to Write. If a permission looks enabled but Write still needs it, try <strong>Restart &amp; check</strong>, then <strong>Repair…</strong> for that permission. Choose <strong>Start project</strong> or <strong>Save and resume</strong> when ready.</p>
+<p class="fine">If Write is missing from Screen &amp; System Audio Recording, use <strong>+</strong> in the top list. In the picker press Shift–Command–G, enter <code>~/Applications/DiffData Write.app</code> and press Return. Choose <strong>Open</strong> and follow the macOS prompts.</p>
 </div></section>
 <section><span class="n">03</span><div>
 <h2>Check one exchange</h2>
@@ -63,10 +64,10 @@ details p{margin-top:9px}footer{padding-top:19px}svg{color:var(--teal)}.fine{fon
 </details>
 <details open><summary>Try a Google Meet call</summary>
 <p>Write shows the recording state only on your Mac. Get everyone’s agreement before enabling automatic transcription.</p>
-<p>In <strong>Configure…</strong>, choose <strong>Call and voice transcripts</strong>. Select <strong>Meet in Chrome</strong> or <strong>Meet in Safari</strong> under <strong>Auto-start on calls</strong>. Complete setup and start or resume the project.</p>
-<p>Join one call with English controls. Keep Meet selected in its own window while you work elsewhere. Mute other tabs in the same browser because their audio can be included. Look for <strong>Transcribing</strong> in Write. Missing controls can leave gaps.</p>
+<p>In <strong>Configure…</strong>, choose <strong>Call and voice transcripts</strong>. Select <strong>Meet in Chrome</strong> or <strong>Meet in Safari</strong> under <strong>Auto-start on Google Meet</strong>. Complete setup and start or resume the project.</p>
+<p>Join one call with English controls. Wait for the microphone indicator in Write. Chrome can switch tabs while Write can still read Meet’s controls. If transcription pauses, return to Meet. In Safari, keep Meet selected in a separate window. Mute other tabs in the same browser because their audio can be included.</p>
 <p>Leave the call or choose <strong>Finish transcription</strong>. Open <strong>Review records</strong> to check the two tracks. The default mic is separate. Remote speaker numbers are estimates and reset each session. Transcripts start excluded. Nothing uploads automatically.</p>
-<p class="fine">For manual sessions, leave all automatic apps unchecked and choose <strong>Transcribe audio…</strong>. Other call apps are experimental. English speech recognition runs locally.</p>
+<p class="fine">For manual sessions, leave all automatic apps unchecked and choose <strong>Transcribe audio…</strong>. Other call apps are manual only. English speech recognition runs locally.</p>
 </details>
 <details><summary>Local data and access</summary>
 <p>Regular Write projects are stored under <code>~/Library/Application Support/DiffData Write</code>. Removing the app does not remove these records. Unchecking a record leaves it on the Mac. Changes in Write do not change copies already exported.</p>
