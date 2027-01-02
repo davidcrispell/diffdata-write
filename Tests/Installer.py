@@ -54,6 +54,8 @@ with tempfile.TemporaryDirectory(dir=base/'build',prefix='tmp-install-') as tmp:
     resources=app/'Contents/Resources'
     assert os.access(helper,os.X_OK) and (resources/'ggml-base.en.bin').stat().st_size>100_000_000
     assert all((resources/name).stat().st_size for name in ('jfk.wav','Whisper-LICENSE.txt'))
+    assert (resources/'wespeaker.mlmodelc/weights/weight.bin').stat().st_size==13264960
+    assert (resources/'WeSpeaker-LICENSE.txt').stat().st_size > 0
     # Use a tiny incomplete package first. The existing copy must survive.
     cache=test/'build/DiffDataWrite.zip'
     good=test/'verified.zip'

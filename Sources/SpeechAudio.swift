@@ -69,10 +69,10 @@ struct SpeechClip {
     let samples: [Float]
     var end: Date { start.addingTimeInterval(Double(samples.count)/Double(SpeechPCM.rate)) }
 
-    func entry(_ text: String, session: UUID, engine: AudioOrigin.Engine) -> Entry? {
+    func entry(_ text: String, session: UUID, engine: AudioOrigin.Engine, app: CallApp? = nil) -> Entry? {
         let clean = text.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !["[BLANK_AUDIO]","[SILENCE]","(silence)"].contains(clean) else { return nil }
-        let origin = AudioOrigin(session:session,track:track,engine:engine)
+        let origin = AudioOrigin(session:session,track:track,engine:engine,application:track == .application ? app : nil)
         let result = Entry(id:UUID(),source:origin.label,method:.speech,startedAt:start,updatedAt:end,
                            fragments:[clean],audio:origin)
         return result.valid ? result : nil
@@ -197,12 +197,12 @@ struct SpeechCuts {
     }
     #endif
 
-    func prepare() async throws {
+    func prepare(allowPrompt: Bool = true) async throws {
         if let installed = Self.whisper { cli = installed; return }
         guard let recognizer = SFSpeechRecognizer(locale:Locale(identifier:"en-US")),
               recognizer.supportsOnDeviceRecognition else { throw AudioIssue.offline }
         var status = SFSpeechRecognizer.authorizationStatus()
-        if status == .notDetermined {
+        if allowPrompt && status == .notDetermined {
             status = await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { continuation.resume(returning:$0) }
             }

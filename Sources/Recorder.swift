@@ -288,7 +288,7 @@ final class Recorder: ObservableObject {
                 includeEstimates = saved.includeEstimates
                 openAtLogin = saved.openAtLogin
                 mode = saved.mode == .live ? .paused : saved.mode
-                if mode == .finished { policy.replyScope = .off }
+                if mode == .finished { policy.automaticCalls = nil; policy.replyScope = .off }
                 status = mode == .finished ? "Project exported" : "No new writing is being collected"
                 configuring = false
                 // Explicit Pause, Stop and Export all survive a relaunch.
@@ -419,6 +419,7 @@ final class Recorder: ObservableObject {
     var live: Bool { mode == .live && !interrupted }
     var activeProject: Bool { project != nil && mode != .finished }
     var setupMissing: Bool {
+        if !policy.callApps.isEmpty && !pendingAccess.isEmpty { return true }
         if policy.needsAccess && !access { return setupFile != nil || repairSetup || activeProject || policy.tools.isEmpty }
         return policy.needsScreen && (!screens || (diagnosticMode && docsCheck != .ready))
     }
@@ -440,6 +441,7 @@ final class Recorder: ObservableObject {
         return "Accessibility"
     }
     var grantHint: String? {
+        if !policy.callApps.isEmpty && !pendingAccess.isEmpty { return "Allow access or turn off automatic calls." }
         if !access && policy.needsAccess { return "Accessibility is needed for desktop chat and document fields." }
         if policy.needsScreen && !screens { return "Allow Screen Recording for the Google Docs canvas." }
         if diagnosticMode && policy.needsScreen && docsCheck.failed { return "Retry the Google Docs test or turn off OCR." }
@@ -568,9 +570,115 @@ final class Recorder: ObservableObject {
             sharedStatus = "\(s.source.rawValue) · \(s.count) saved for review"
         }
     }
-    func startAudio(_ mode: AudioMode, consent: Bool) {
-        guard canTranscribe, consent, let projectID = project?.id else { return }
-        let session = AudioSession(mode)
+    private var callWatch: Task<Void,Never>?
+    private var callTrigger = CallTrigger()
+    @Published private(set) var callStatus: String?
+    var canRetryCall: Bool { audio == nil && !enabledCalls.isEmpty && callTrigger.skipped.contains { enabledCalls.contains($0.app) } }
+    func retryCalls() {
+        guard canRetryCall else { return }
+        callTrigger = CallTrigger()
+        callStatus = "Watching for joined calls"
+    }
+    func selectCallApp(_ app: CallApp, on: Bool) {
+        guard mayEditSetup, policy.manualAudio == true, CallApp.automatic.contains(app) else { return }
+        var selected = policy.callApps
+        if on { selected.insert(app) } else { selected.remove(app) }
+        policy.automaticCalls = selected.isEmpty ? nil : selected
+        if on { audioPreparation = .meet }
+        permissionQueue.removeAll()
+        refreshPermissions()
+        _ = saveSetup()
+    }
+
+    private var enabledCalls: Set<CallApp> {
+        guard live, !configuring, !diagnosticMode, let project, project.mode == .live,
+              project.setupFile?.focus != true else { return [] }
+        return project.policy.callApps.intersection(CallApp.automatic)
+    }
+
+    // This runs independently of the typing timer. Slow browser AX requests
+    // must never delay writes, UI updates, or project pause/stop.
+    private func watchCalls() {
+        callWatch?.cancel()
+        let enabled = enabledCalls
+        guard !enabled.isEmpty else { callStatus = nil; return }
+        callStatus = "Watching for joined calls"
+        guard !simulated else { return }
+        callWatch = Task { [weak self] in
+            var readers = [pid_t:CallReader]()
+            while !Task.isCancelled {
+                if let self, self.enabledCalls == enabled {
+                    if self.canTranscribe && !self.showingAudioSetup {
+                        // The regular project timer refreshes access even in audio-only projects.
+                        if self.pendingAccess.isEmpty {
+                            var found = [CallKey](), ambiguous = false
+                            var active = [pid_t:CallReader]()
+                            for client in CallApp.automatic where enabled.contains(client) {
+                                for process in client.running {
+                                    let pid = process.processIdentifier
+                                    let reader = readers[pid] ?? CallReader(client,pid:pid)
+                                    active[pid] = reader
+                                    let observation = await reader.read()
+                                    guard !Task.isCancelled else { return }
+                                    switch observation {
+                                    case .joined(let state):
+                                        found.append(CallKey(app:client,pid:pid,call:state.call))
+                                    case .multiple: ambiguous = true
+                                    case .none: break
+                                    }
+                                }
+                            }
+                            readers = active
+                            self.detectCalls(found,ambiguous:ambiguous)
+                        } else {
+                            self.callTrigger.resetCandidate()
+                            self.callStatus = "Automatic calls need access. Open Configure to check permissions."
+                        }
+                    } else {
+                        readers.removeAll()
+                        self.callTrigger.resetCandidate()
+                    }
+                } else { return }
+                do { try await Task.sleep(for:.milliseconds(950)) } catch { return }
+            }
+        }
+    }
+
+    func detectCalls(_ found: [CallKey], ambiguous: Bool = false) {
+        let approved = enabledCalls
+        guard !approved.isEmpty, canTranscribe, !showingAudioSetup, pendingAccess.isEmpty,
+              found.allSatisfy({ approved.contains($0.app) && $0.pid > 0 }) else {
+            callTrigger.resetCandidate()
+            return
+        }
+        let start = callTrigger.consider(found,ambiguous:ambiguous)
+        let message: String
+        if ambiguous || found.count > 1 {
+            message = "Multiple calls detected. Automatic transcription is waiting."
+        } else if let first = found.first, callTrigger.skipped.contains(first) {
+            message = "Automatic transcription is off for this call."
+        } else {
+            message = found.isEmpty ? "Watching for joined calls" : "Checking call controls…"
+        }
+        if callStatus != message { callStatus = message }
+        if let start {
+            beginAudio(.meet,client:start.app,detected:start)
+        }
+    }
+
+    func finishAudio() {
+        guard let audio else { return }
+        if let key = audio.callKey, enabledCalls.contains(key.app) { callTrigger.ignore(key) }
+        audio.finish()
+    }
+    func startAudio(_ mode: AudioMode, consent: Bool, client: CallApp = .safari) {
+        guard canTranscribe, consent else { return }
+        beginAudio(mode,client:client,detected:nil)
+    }
+    private func beginAudio(_ mode: AudioMode, client: CallApp, detected: CallKey?) {
+        guard canTranscribe, let projectID = project?.id else { return }
+        callTrigger.resetCandidate()
+        let session = AudioSession(mode,client:client,detected:detected)
         audio = session
         audioStatus = nil
         audioPreview = nil
@@ -590,13 +698,21 @@ final class Recorder: ObservableObject {
         }
         session.ended = { [weak self, weak session] message in
             guard let self, let session, audio === session else { return }
+            if session.automatic, session.failed, let key = session.callKey {
+                callTrigger.ignore(key)
+            }
             audio = nil
+            if callStatus != nil && !enabledCalls.isEmpty { callStatus = "Watching for joined calls" }
             audioStatus = message
             audioPreview = nil
         }
         if !simulated { session.start() }
     }
     private func stopAudio() {
+        callWatch?.cancel()
+        callWatch = nil
+        callTrigger.resetCandidate()
+        callStatus = nil
         showingAudioSetup = false
         audio?.cancel()
     }
@@ -612,7 +728,10 @@ final class Recorder: ObservableObject {
         names += policy.domains.sorted()
         names += Tool.allCases.filter(policy.tools.contains).map(\.rawValue)
         if policy.collectReplies { names.append("Agent replies") }
-        if policy.manualAudio == true { names.append("Manual transcripts") }
+        if policy.manualAudio == true {
+            names.append(policy.callApps.isEmpty ? "Manual transcripts" :
+                         "Auto calls in " + policy.callApps.map(\.name).sorted().joined(separator:", "))
+        }
         return names.joined(separator: ", ")
     }
 
@@ -813,6 +932,7 @@ final class Recorder: ObservableObject {
     // Invoked on a user change in setup, never from the periodic permission
     // poll. Spend the deferred check before a prompt or possible relaunch.
     func sourceSelectionChanged() {
+        if policy.manualAudio != true && policy.automaticCalls != nil { policy.automaticCalls = nil }
         policy.normalizeReplies()
         if configuring && !diagnosticMode && !live {
             if !permissionQueue.isEmpty { permissionQueue = [] }
@@ -838,7 +958,7 @@ final class Recorder: ObservableObject {
         }
     }
     func configure() {
-        if mode == .finished { policy.replyScope = .off; setupFile = nil }
+        if mode == .finished { policy.automaticCalls = nil; policy.replyScope = .off; setupFile = nil }
         approvedSetup = false
         resumeOnCancel = live
         if mode == .live { pause() }
@@ -948,7 +1068,7 @@ final class Recorder: ObservableObject {
             try store.write(next)
             vault = v; project = next
         } catch { diskError(); return }
-        if new { claudeLocalChats.removeAll(); claudePositions.removeAll() }
+        if new { callTrigger = CallTrigger(); claudeLocalChats.removeAll(); claudePositions.removeAll() }
         if new { entries.removeAll(); excluded.removeAll(); audioStatus = nil; sharedStatus = nil; historyNote = nil }
         if openAtLogin != previousLogin { loginWarning = login.apply(openAtLogin) }
         else if openAtLogin && !simulated && !LoginItem.approved {
@@ -985,9 +1105,10 @@ final class Recorder: ObservableObject {
             sessions.append(SessionFiles(.claude,root:dir,policy:policy,now:now))
         }
         status = policy.needsAccess ? "Waiting for a writing app" :
-            policy.tools.isEmpty ? "Ready for a manual transcript" :
+            policy.tools.isEmpty ? (policy.callApps.isEmpty ? "Ready for a manual transcript" : "Watching for calls") :
             policy.collectReplies ? "Listening for new prompts and replies" : "Listening for new prompts"
         pollHistories()
+        if live { watchCalls() }
         guard !simulated, live else { return }
         refreshPermissions()
         let t = Timer(timeInterval: policy.needsAccess ? 0.14 : 0.75, repeats: true) { [weak self] _ in
@@ -1096,14 +1217,15 @@ final class Recorder: ObservableObject {
     // Outside setup, recapture can only check grants. It never requests privileges.
     func refreshPermissions() {
         guard !simulated else { return }
-        let audioSetup = configuring && policy.manualAudio == true
+        let audioSetup = (configuring || (live && !policy.callApps.isEmpty)) && policy.manualAudio == true
+        let preparation: AudioMode = policy.callApps.isEmpty ? audioPreparation : .meet
         if audioSetup {
-            let snapshot = SetupAccess.check(preparing:audioPreparation,whisper:bundledWhisper)
+            let snapshot = SetupAccess.check(preparing:preparation,whisper:bundledWhisper)
             if setupAccess != snapshot { setupAccess = snapshot }
         }
-        let granted = (policy.needsAccess || (audioSetup && audioPreparation == .meet)) && AXIsProcessTrusted()
+        let granted = (policy.needsAccess || (audioSetup && preparation == .meet)) && AXIsProcessTrusted()
         if access != granted { access = granted }
-        let recording = (policy.needsScreen || (audioSetup && audioPreparation.usesSafari)) && CGPreflightScreenCaptureAccess()
+        let recording = (policy.needsScreen || (audioSetup && preparation.usesApp)) && CGPreflightScreenCaptureAccess()
         if screens != recording { screens = recording }
         if !granted || !recording { finishDocument(drain:false) }
         updateChecks()
@@ -2522,6 +2644,7 @@ final class Recorder: ObservableObject {
         clearDesktopReads()
         tails.removeAll(); sessions.removeAll(); pairs.clear(); historyMatches = HistoryMatches(); connected.removeAll()
         cancelPendingChecks()
+        stopAudio()
         mode = .finished; project = final
         openAtLogin = false; configuring = false; reviewing = false
         status = "Project exported"; error = nil

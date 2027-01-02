@@ -101,9 +101,9 @@ struct Dashboard: View {
             if let audio = r.audio {
                 VStack(alignment:.leading,spacing:5) {
                     HStack {
-                        Label(audio.mode.rawValue,systemImage:"waveform.circle.fill").foregroundStyle(.red).fontWeight(.medium)
+                        Label("Transcribing · " + audio.title,systemImage:"waveform.circle.fill").foregroundStyle(.red).fontWeight(.medium)
                         Spacer()
-                        Button(audio.finishing ? "Finishing…" : "Finish transcription") { audio.finish() }.disabled(audio.finishing)
+                        Button(audio.finishing ? "Finishing…" : "Finish transcription") { r.finishAudio() }.disabled(audio.finishing)
                     }
                     Text(r.audioStatus ?? "Preparing audio…").font(.callout).foregroundStyle(quiet)
                     if let text = r.audioPreview { Text(verbatim:text).lineLimit(2).font(.callout) }
@@ -169,21 +169,21 @@ struct Dashboard: View {
     private func permissionLabel(_ kind: SetupAccess.Kind) -> (String,String) {
         let audio = r.policy.manualAudio == true
         let meet = audio && r.audioPreparation == .meet
-        let safari = audio && r.audioPreparation.usesSafari
+        let playback = audio && r.audioPreparation.usesApp
         switch kind {
         case .accessibility:
             let fields = r.policy.needsAccess
-            let purpose = fields && meet ? "Read selected writing fields and check Meet’s mute and leave controls." :
-                meet ? "Check Meet’s mute and leave controls." :
+            let purpose = fields && meet ? "Read selected writing fields and check mute and leave controls." :
+                meet ? "Check call mute and leave controls." :
                 r.policy.readChatGPT || (r.policy.collectReplies && r.policy.claudeDesktop)
                     ? "Read selected writing fields and match visible replies." : "Read edits in selected app and web fields."
             return (r.accessibilityName,purpose)
         case .screen:
-            let purpose = safari && r.policy.needsScreen ? "Read the Docs canvas and transcribe Safari audio in a session." :
-                safari ? "Transcribe all audible Safari tabs during a session." : "Read the Google Docs canvas with on-device OCR."
-            return (safari ? "Screen & System Audio Recording" : "Screen Recording",purpose)
+            let purpose = playback && r.policy.needsScreen ? "Read the Docs canvas and transcribe the selected app’s audio." :
+                playback ? "Transcribe the selected app, including its other audible tabs." : "Read the Google Docs canvas with on-device OCR."
+            return (playback ? "Screen & System Audio Recording" : "Screen Recording",purpose)
         case .microphone:
-            return ("Microphone",meet ? "Transcribe your side of Meet while unmuted." : "Transcribe your voice during a mic session.")
+            return ("Microphone",meet ? "Transcribe the default microphone while unmuted." : "Transcribe your voice during a mic session.")
         case .speech:
             return ("Speech Recognition","Use on-device Apple Speech for English transcripts.")
         }
@@ -222,7 +222,7 @@ struct Dashboard: View {
                         .foregroundStyle(r.pendingAccess.isEmpty ? green : quiet).font(.caption)
                 }
             }.padding(.bottom,4)
-            if r.policy.manualAudio == true {
+            if r.policy.manualAudio == true && r.policy.callApps.isEmpty {
                 Text("You can grant audio access later when you start transcription.")
                     .font(.caption).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true).padding(.bottom,4)
             }
@@ -610,6 +610,35 @@ struct Dashboard: View {
         return Policy.supportedApps.merging(r.policy.apps) { known,_ in known }
     }
 
+    private func callChoice(_ app: CallApp) -> some View {
+        Toggle(app.callName,isOn:Binding(get:{ r.policy.callApps.contains(app) },
+            set:{ r.selectCallApp(app,on:$0) })).toggleStyle(CheckStyle())
+    }
+    private var callOptions: some View {
+        VStack(alignment:.leading,spacing:8) {
+            Text("Auto-start on calls").fontWeight(.medium)
+            Text("Choose where Write should start when you join a call. Only use this where everyone agrees. Write doesn’t notify participants.")
+                .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+            HStack(spacing:18) {
+                ForEach(CallApp.primary,id:\.self) { app in callChoice(app) }
+            }
+            DisclosureGroup("Other call apps · Experimental") {
+                LazyVGrid(columns:Array(repeating:GridItem(.flexible(),alignment:.leading),count:3),alignment:.leading,spacing:9) {
+                    ForEach(CallApp.automatic.filter { !CallApp.primary.contains($0) },id:\.self) { app in callChoice(app) }
+                }.padding(.vertical,7)
+            }
+            if !r.policy.callApps.isEmpty {
+                Text("Write checks English mute and leave controls. Keep Meet in its own window and mute other tabs. All audible tabs in the same browser can be included.")
+                    .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+            } else {
+                Picker("Prepare access for",selection:Binding(get:{ r.audioPreparation },set:r.prepareAudio)) {
+                    ForEach([AudioMode.meet,.safari,.voice],id:\.self) { mode in Text(mode.title).tag(mode) }
+                }.pickerStyle(.menu).fixedSize()
+                Text("Without a selected app, start sessions manually.").foregroundStyle(quiet)
+            }
+        }.font(.system(size:12)).padding(.leading,21).padding(.top,7)
+    }
+
     private var sources: some View {
         VStack(alignment:.leading,spacing:0) {
             HStack {
@@ -661,16 +690,10 @@ struct Dashboard: View {
                     .toggleStyle(CheckStyle()).padding(.top,11)
             }
             if offered == nil || offered?.manualAudio == true {
-                Toggle("Safari and voice transcripts",isOn:Binding(
-                    get:{ r.policy.manualAudio == true },set:{ r.policy.manualAudio = $0 ? true : nil }))
+                Toggle("Call and voice transcripts",isOn:Binding(
+                    get:{ r.policy.manualAudio == true },set:{ r.policy.manualAudio = $0 ? true : nil; if !$0 { r.policy.automaticCalls = nil } }))
                     .toggleStyle(CheckStyle()).padding(.top,11)
-                if r.policy.manualAudio == true {
-                    Picker("Prepare access for",selection:Binding(get:{ r.audioPreparation },set:r.prepareAudio)) {
-                        ForEach([AudioMode.meet,.safari,.voice],id:\.self) { mode in Text(mode.rawValue).tag(mode) }
-                    }.pickerStyle(.menu).fixedSize().padding(.leading,21).padding(.top,5)
-                }
-                Text("Start each session manually. Audio stays off until you confirm.")
-                    .foregroundStyle(quiet).font(.system(size:12)).padding(.leading,21).padding(.top,3)
+                if r.policy.manualAudio == true { callOptions }
             }
         }
     }
@@ -746,7 +769,7 @@ struct Dashboard: View {
         } else {
             r.policy.replyScope = .off
             r.policy.apps.removeAll(); r.policy.domains.removeAll(); r.policy.tools.removeAll()
-            r.policy.docs = false; r.policy.slackWeb = false; r.policy.manualAudio = nil
+            r.policy.docs = false; r.policy.slackWeb = false; r.policy.manualAudio = nil; r.policy.automaticCalls = nil
         }
     }
     func sourceToggle(_ label: String, _ key: SourceKey, _ selected: Binding<Bool>) -> some View {
@@ -784,7 +807,10 @@ struct Dashboard: View {
                     Text(r.notice ?? "Recording has ended. Your local copy is still available.").foregroundStyle(quiet)
                 } else {
                     Text("\(r.reviewRecords.count) \(r.reviewRecords.count == 1 ? "record" : "records") saved").font(.system(size: 28, weight: .medium)).tracking(-0.6)
-                    Text(r.status).foregroundStyle(quiet)
+                    if r.live && !r.policy.needsAccess && r.policy.tools.isEmpty && r.policy.manualAudio == true {
+                        Text(r.audio == nil ? "Transcripts stay on this Mac." : "New transcripts start excluded from export.")
+                            .foregroundStyle(quiet)
+                    } else { Text(r.status).foregroundStyle(quiet) }
                 }
             }.padding(.vertical, 18)
             Spacer()
@@ -831,8 +857,12 @@ struct Dashboard: View {
                         Button { r.showingAudioSetup = true } label: {
                             Label("Transcribe audio…",systemImage:"waveform")
                         }.disabled(!r.canTranscribe)
-                        Text(r.audioStatus ?? (r.live ? "Safari, Google Meet or a voice note" : "Resume the project to transcribe."))
-                            .font(.system(size:12)).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true).textSelection(.enabled)
+                        VStack(alignment:.leading,spacing:3) {
+                            if let state = r.callStatus { Text(state) }
+                            if let note = r.audioStatus { Text(note).textSelection(.enabled) }
+                            else if r.callStatus == nil { Text(r.live ? "Calls, app playback or a voice note" : "Resume the project to transcribe.") }
+                            if r.canRetryCall { Button("Retry automatic calls") { r.retryCalls() } }
+                        }.font(.system(size:12)).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
                     }
                 } else {
                     Text(r.audio != nil ? "Finish transcription to keep the last words. Pause discards pending audio." :
@@ -1211,9 +1241,12 @@ struct Dashboard: View {
 struct AudioSetup: View {
     @ObservedObject var r: Recorder
     @State private var mode: AudioMode
+    @State private var client: CallApp
     init(r: Recorder) {
         self.r = r
         _mode = State(initialValue:r.audioPreparation)
+        let choices = CallApp.primary + CallApp.automatic
+        _client = State(initialValue:choices.first(where:r.policy.callApps.contains) ?? .safari)
     }
     @State private var consent = false
     @Environment(\.dismiss) private var dismiss
@@ -1221,39 +1254,43 @@ struct AudioSetup: View {
         VStack(alignment:.leading,spacing:16) {
             Label("Transcribe audio",systemImage:"waveform").font(.title2.weight(.semibold))
             Picker("Source",selection:$mode) {
-                ForEach(AudioMode.allCases,id:\.self) { source in Text(source.rawValue).tag(source) }
+                ForEach(AudioMode.allCases,id:\.self) { source in Text(source.title).tag(source) }
             }.labelsHidden().pickerStyle(.segmented).onChange(of:mode) { _,_ in consent = false }
             VStack(alignment:.leading,spacing:9) {
-                if mode.usesSafari {
-                    Label("All audible Safari tabs and windows",systemImage:"safari").fontWeight(.medium)
-                    Text("Mute every other tab first. macOS may ask for Screen & System Audio Recording. This session takes audio only.")
+                if mode.usesApp {
+                    Picker(mode == .meet ? "Call" : "App",selection:$client) {
+                        ForEach(CallApp.allCases,id:\.self) { option in
+                            Text(mode == .meet ? option.callName : option.name).tag(option)
+                        }
+                    }.onChange(of:client) { _,_ in consent = false }
+                    Label("All audible \(client.name) tabs and windows",systemImage:"speaker.wave.2").fontWeight(.medium)
+                    Text("Mute other audio in this app. macOS may ask for Screen & System Audio Recording.")
                 }
                 switch mode {
                 case .safari:
                     Text("The microphone stays off. Finish manually when playback ends.")
                 case .meet:
-                    Label("Default microphone and Safari on separate tracks",systemImage:"mic").fontWeight(.medium)
-                    Text("Join the call first and keep Meet selected in Safari. DiffData checks English mute and leave controls via Accessibility. Mute detection can lag. Use headphones and finish before a private conversation.")
+                    Label("Default microphone and call audio on separate tracks",systemImage:"mic").fontWeight(.medium)
+                    Text("Join one call first. Leave its English mic and leave controls accessible. Use a separate browser window. Mute changes can lag. Other apps are experimental.")
+                    Text("Write doesn’t notify participants. Tell everyone before starting.")
                 case .voice:
                     Label("Default microphone only",systemImage:"mic").fontWeight(.medium)
-                    Text("For personal dictation. This records nearby voices independently of any call’s mute button. Use Google Meet mode for calls.")
+                    Text("For personal dictation. This records nearby voices independently of call mute buttons.")
                 }
             }.fixedSize(horizontal:false,vertical:true)
             Divider()
             Text(LocalSpeech.whisper == nil ? "English · Apple Speech on this Mac" : "English · Whisper on this Mac")
                 .fontWeight(.medium)
-            if mode == .meet {
-                Text("The Safari track can include everyone you hear. Write keeps the microphone track separate and does not identify individual speakers.")
-                    .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
-            }
-            Text("Only text and timing are kept. Transcripts start excluded from export. Include them in Review records after checking for mistakes and private details.")
+            Text(mode == .meet
+                 ? "Speaker numbers are estimates for this call. Review transcripts before including them in an export."
+                 : "Write saves text, timing and source details. Review transcripts before including them in an export.")
                 .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
             Toggle("I have permission to transcribe this audio and everyone on the call agrees.",
                    isOn:$consent).fixedSize(horizontal:false,vertical:true)
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Start transcription") { r.startAudio(mode,consent:consent) }
+                Button("Start transcription") { r.startAudio(mode,consent:consent,client:client) }
                     .keyboardShortcut(.defaultAction).disabled(!consent || !r.canTranscribe)
             }
         }.padding(24).frame(width:500)

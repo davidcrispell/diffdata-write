@@ -61,16 +61,19 @@ details p{margin-top:9px}footer{padding-top:19px}svg{color:var(--teal)}.fine{fon
 <p>Choose <strong>Continue</strong>. Focus the intended Signal or Slack conversation or Google Doc, then use <strong>Start here</strong> in Write’s menu bar within two minutes. Keep that view in front. Choose <strong>Stop shared capture</strong> to end the session. Switching apps also ends it. Ordinary writing capture can continue.</p>
 <p>Only visible message text or estimated Docs additions are eligible. The reader may miss content and cannot verify authors. If a view cannot be read, use <strong>Paste text</strong> for an approved excerpt or call transcript. Shared items start excluded. Select each one you want in <strong>Review records</strong>.</p>
 </details>
-<details><summary>Other sources and audio</summary>
-<p>In <strong>Configure…</strong>, select the apps you use or import a setup file. Google Docs capture estimates visible edits with OCR. It does not retrieve document revision history.</p>
-<p>For a call, get everyone’s agreement before choosing <strong>Transcribe audio…</strong>. Write does not notify participants. Keep the Google Meet tab selected in Safari and mute other Safari tabs. <strong>Finish transcription</strong> saves the final segment. Audio transcripts start excluded from export. In Meet, remote voices share the Safari track. Your microphone has its own track. Whisper runs in English and does not identify individual speakers.</p>
+<details open><summary>Try a Google Meet call</summary>
+<p>Write shows the recording state only on your Mac. Get everyone’s agreement before enabling automatic transcription.</p>
+<p>In <strong>Configure…</strong>, choose <strong>Call and voice transcripts</strong>. Select <strong>Meet in Chrome</strong> or <strong>Meet in Safari</strong> under <strong>Auto-start on calls</strong>. Complete setup and start or resume the project.</p>
+<p>Join one call with English controls. Keep Meet selected in its own window while you work elsewhere. Mute other tabs in the same browser because their audio can be included. Look for <strong>Transcribing</strong> in Write. Missing controls can leave gaps.</p>
+<p>Leave the call or choose <strong>Finish transcription</strong>. Open <strong>Review records</strong> to check the two tracks. The default mic is separate. Remote speaker numbers are estimates and reset each session. Transcripts start excluded. Nothing uploads automatically.</p>
+<p class="fine">For manual sessions, leave all automatic apps unchecked and choose <strong>Transcribe audio…</strong>. Other call apps are experimental. English speech recognition runs locally.</p>
 </details>
 <details><summary>Local data and access</summary>
 <p>Regular Write projects are stored under <code>~/Library/Application Support/DiffData Write</code>. Removing the app does not remove these records. Unchecking a record leaves it on the Mac. Changes in Write do not change copies already exported.</p>
 <p>Only allow sources you have permission to record. Keep private apps deselected. On an upgrade, macOS may ask again for access. Use <strong>Configure…</strong> to check selected sources before resuming.</p>
 </details>
 <details><summary>Build this version from source</summary>
-<p>The prebuilt installer works offline. To build the same version yourself, quit Write, extract <a href="Support/Source.zip">Support/Source.zip</a>, and open Terminal in the extracted source folder. Run <code>./start</code> with Xcode Command Line Tools and an internet connection. It prepares Whisper automatically.</p>
+<p>The prebuilt installer works offline. To build the same version yourself, quit Write, extract <a href="Support/Source.zip">Support/Source.zip</a>, and open Terminal in the extracted source folder. Run <code>./start</code> with Xcode Command Line Tools and an internet connection. It prepares Whisper and the speaker model automatically.</p>
 </details>
 <footer><span>DiffData Write &nbsp;·&nbsp; Local evaluation</span><a href="Support/Source.zip">Source and README for build @BUILD@</a></footer>
 </main>

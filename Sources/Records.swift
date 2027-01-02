@@ -1,14 +1,26 @@
 import Foundation
 
-// One random ID per explicit session. A track identifies an audio source,
+// One random ID per transcription session. A track identifies an audio source,
 // never the speaker or the person responsible for the words.
 struct AudioOrigin: Codable, Equatable {
-    enum Track: String, Codable { case safari, microphone }
+    enum Track: String, Codable { case safari, microphone, application }
     enum Engine: String, Codable { case apple = "apple_on_device", whisper = "whisper_base_en" }
     let session: UUID
     let track: Track
     let engine: Engine
-    var label: String { track == .safari ? "Safari audio" : "Microphone" }
+    var application: CallApp? = nil
+    var speaker: Int? = nil
+    var speakerLabel: String {
+        if track == .microphone { return "Local mic" }
+        return speaker.map { "Speaker \($0) (estimated)" } ?? "Speaker unknown"
+    }
+    var label: String {
+        switch track {
+        case .safari: return "Safari audio"
+        case .microphone: return "Microphone"
+        case .application: return (application?.name ?? "App") + " audio"
+        }
+    }
 }
 
 // Facts about a draft, never old field values, raw keystrokes, or deleted text.
@@ -185,7 +197,7 @@ struct WritingRecord: Identifiable {
         case .shared: return "May include other people · authorship unverified"
         case .speech:
             let duration = max(1, Int(updatedAt.timeIntervalSince(startedAt).rounded()))
-            return "\(duration)s · \(first.audio?.engine == .whisper ? "Whisper" : "Apple Speech") · speaker unverified"
+            return "\(duration)s · \(first.audio?.engine == .whisper ? "Whisper" : "Apple Speech") · \(first.audio?.speakerLabel ?? "Speaker unknown")"
         case .fragments:
             return fragments.count > 1 ? "\(fragments.count) fragments · gaps unknown" : "Start and end unknown"
         case .draft, .insertion:

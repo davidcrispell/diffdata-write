@@ -6,13 +6,23 @@ enum AudioMode: String, CaseIterable {
     case safari = "Safari playback"
     case meet = "Google Meet in Safari"
     case voice = "Mic only"
-    var usesSafari: Bool { self != .voice }
+    // Keep the serialized choices from earlier projects.
+    var title: String {
+        switch self {
+        case .safari: return "App playback"
+        case .meet: return "Voice call"
+        case .voice: return rawValue
+        }
+    }
+    var usesApp: Bool { self != .voice }
     var usesMic: Bool { self != .safari }
-    func accepts(_ track: AudioOrigin.Track) -> Bool { track == .safari ? usesSafari : usesMic }
+    func accepts(_ track: AudioOrigin.Track, app: CallApp) -> Bool {
+        track == .microphone ? usesMic : usesApp && track == app.track
+    }
 }
 
-// Keep the call identifier in memory only. A change of tab or meeting ends
-// the session. The labels are actions, so "Turn on" means currently muted.
+// Keep the call identifier in memory only. Never derive mute state from audio activity.
+// The labels are actions, so "Turn on" means currently muted.
 struct MeetState: Equatable {
     let call: String
     let unmuted: Bool
@@ -31,72 +41,6 @@ struct MeetState: Equatable {
         case "turn on microphone", "unmute microphone", "unmute your microphone": return .unmute
         default: return nil
         }
-    }
-}
-
-// Only inspect the selected Safari window, its top-level URL and button
-// labels on a verified Meet page. Never request text, participants or captions.
-private actor MeetReader {
-    private let app: AXUIElement
-    private var cached: (window:AXUIElement, page:AXUIElement, leave:AXUIElement, mic:AXUIElement)?
-    init(pid: pid_t) {
-        app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app,0.10)
-    }
-    private func button(_ item: AXUIElement) -> MeetState.Action? {
-        guard item.attr("AXEnabled") as? Bool != false, item.attr("AXHidden") as? Bool != true else { return nil }
-        for key in ["AXDescription","AXTitle","AXHelp"] {
-            if let label = item.string(key), let action = MeetState.action(label) { return action }
-        }
-        return nil
-    }
-    func read() -> MeetState? {
-        guard AXIsProcessTrusted(), let window = app.child("AXMainWindow") ?? app.child("AXFocusedWindow") else { return nil }
-        let document = window.url("AXDocument")
-        let expected = MeetState.callID(document)
-        if document != nil && expected == nil { return nil }
-        if let cached, let expected, CFEqual(cached.window,window),
-           MeetState.callID(cached.page.url("AXURL")) == expected,
-           button(cached.leave) == .leave, let mic = button(cached.mic), mic != .leave {
-            return MeetState(call:expected,unmuted:mic == .mute)
-        }
-        cached = nil
-        let limit = DispatchTime.now() + .milliseconds(800)
-        var queue = [window], index = 0
-        var page: AXUIElement?, leave: AXUIElement?, mic: AXUIElement?
-        var call: String?
-        while index < queue.count && index < 1200 && DispatchTime.now() < limit {
-            let node = queue[index]
-            index += 1
-            guard let role = node.string("AXRole") else { continue }
-            if role == "AXWebArea" {
-                if page != nil { continue } // never descend into embedded frames
-                guard let id = MeetState.callID(node.url("AXURL")), expected == nil || id == expected else { return nil }
-                call = id
-                page = node
-                queue = []; index = 0
-            } else if role == "AXButton", page != nil {
-                if let action = button(node) {
-                    if action == .leave { leave = node } else { mic = node }
-                    if let call, let page, let leave, let mic, let action = button(mic), action != .leave {
-                        cached = (window,page,leave,mic)
-                        return MeetState(call:call,unmuted:action == .mute)
-                    }
-                }
-                continue
-            } else if !Self.shouldDescend(role) {
-                continue
-            }
-            if let children = node.attr("AXChildren") as? [AXUIElement] {
-                queue.append(contentsOf:children.prefix(max(0,1200-queue.count)))
-            }
-        }
-        return nil
-    }
-    // In Safari the selected web area lives *inside* an AXTabGroup.
-    // A different group contains the tab bar. Skip individual tab buttons.
-    static func shouldDescend(_ role: String) -> Bool {
-        !["AXToolbar","AXRadioButton","AXTab","AXStaticText","AXTextArea","AXTextField","AXMenu","AXLink","AXImage"].contains(role)
     }
 }
 
@@ -131,12 +75,12 @@ struct MeetGate {
     mutating func confirm(_ next: MeetState?, at time: Date) throws -> [AudioBlock] {
         defer { held.removeAll(keepingCapacity:true); samples = 0 }
         guard let next, next.call == state.call, (0...1.5).contains(time.timeIntervalSince(since)) else {
-            throw AudioIssue("Meet controls or the call changed. Transcription ended. Keep the joined Meet tab selected in Safari.")
+            throw AudioIssue("Lost the joined call or its controls. Unverified audio was discarded.")
         }
         if next.unmuted && !state.unmuted { micOpenSince = time }
         state = next
         since = time
-        return held.filter { $0.track == .safari || next.unmuted }
+        return held.filter { $0.track != .microphone || next.unmuted }
     }
 }
 
@@ -144,7 +88,7 @@ struct MeetGate {
 // framework-owned buffer, or let microphone callbacks wait for decoding.
 private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label:"org.diffdata.write.pcm",qos:.userInitiated)
-    private let safari = SpeechPCM(), mic = SpeechPCM()
+    private let playback = SpeechPCM(), mic = SpeechPCM()
     private let slots = DispatchSemaphore(value:100)
     private var failed = false
     private var microphone: AVAudioEngine?
@@ -153,14 +97,18 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
     private var sawSignal = false
     private let micSlots = DispatchSemaphore(value:12)
     let event: @MainActor (Result<AudioBlock,AudioIssue>) -> Void
-    init(_ event: @escaping @MainActor (Result<AudioBlock,AudioIssue>) -> Void) { self.event = event }
+    let client: CallApp
+    init(_ client: CallApp, _ event: @escaping @MainActor (Result<AudioBlock,AudioIssue>) -> Void) {
+        self.client = client
+        self.event = event
+    }
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, sampleBuffer.isValid, sampleBuffer.dataReadiness == .ready,
               sampleBuffer.numSamples > 0 else { return }
-        receive(.safari,at:Date()) { try safari.read(sampleBuffer) }
+        receive(client.track,at:Date()) { try playback.read(sampleBuffer) }
     }
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        DispatchQueue.main.async { self.event(.failure(AudioIssue("Safari audio stopped. Check Screen & System Audio Recording access."))) }
+        DispatchQueue.main.async { self.event(.failure(AudioIssue("App audio stopped. Check Screen & System Audio Recording access."))) }
     }
     private func receive(_ track: AudioOrigin.Track, at end: Date, read: () throws -> [Float]) {
         guard !failed else { return }
@@ -176,7 +124,7 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
             }
         } catch {
             failed = true
-            let label = track == .safari ? "Safari" : "Microphone"
+            let label = track == .microphone ? "Microphone" : client.name
             let issue = AudioIssue("\(label) input stopped. \(error.localizedDescription)")
             DispatchQueue.main.async { self.event(.failure(issue)) }
         }
@@ -278,15 +226,29 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
     let id = UUID()
     let mode: AudioMode
     private let speech = LocalSpeech()
+    private var speakers: CallSpeakers?
+    private var labeling: Task<Void,Never>?
     private var phase = Phase.preparing
     private var startup: Task<Void,Never>?
     private var monitor: Task<Void,Never>?
     private var input: AudioInput?
     private var stream: SCStream?
-    private var safari: NSRunningApplication?
-    private var reader: MeetReader?
+    private var target: NSRunningApplication?
+    private var reader: CallReader?
     private var gate: MeetGate?
-    private var safariCuts = SpeechCuts(.safari), micCuts = SpeechCuts(.microphone)
+    private var lostControls: Date?
+    private var playbackCuts: SpeechCuts
+    private var micCuts = SpeechCuts(.microphone)
+    let client: CallApp
+    let automatic: Bool
+    private(set) var callKey: CallKey?
+    var title: String {
+        switch mode {
+        case .meet: return client.callName + (automatic ? " · Auto" : "")
+        case .safari: return client.name + " playback"
+        case .voice: return mode.title
+        }
+    }
     private var pending = [SpeechClip]()
     private var decoding = false
     private var began = Date.distantPast
@@ -305,42 +267,54 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
     var store: ((Entry) -> Bool)?
     var ended: ((String) -> Void)?
     var finishing: Bool { phase == .finishing }
+    private(set) var failed = false
 
-    init(_ mode: AudioMode) { self.mode = mode }
+    init(_ mode: AudioMode, client: CallApp = .safari, detected: CallKey? = nil) {
+        self.mode = mode
+        self.client = client
+        self.playbackCuts = SpeechCuts(client.track)
+        #if !TESTING
+        if mode == .meet, let url = CallSpeakers.bundled { speakers = CallSpeakers(url:url) }
+        #endif
+        self.automatic = detected != nil
+        self.callKey = detected
+    }
+    private struct CallChanged: Error {}
     func start() {
         changed?("Checking on-device English recognition…")
         startup = Task { [weak self] in
             guard let self else { return }
             do { try await open() }
             catch is CancellationError { return }
-            catch let issue as AudioIssue { cancel(issue.message) }
-            catch { cancel("Unable to start Safari audio. Check Screen & System Audio Recording and reopen the app.") }
+            catch is CallChanged { cancel("The call changed during setup. Watching for joined calls.") }
+            catch let issue as AudioIssue { failed = true; cancel(issue.message) }
+            catch { failed = true; cancel("Unable to start \(client.name) audio. Check Screen & System Audio Recording and reopen the app.") }
         }
     }
 
     private func open() async throws {
-        try await speech.prepare()
+        try await speech.prepare(allowPrompt:!automatic)
         try Task.checkCancellation()
-        if mode.usesSafari {
-            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier:"com.apple.Safari").first(where:{ !$0.isTerminated }) else {
-                throw AudioIssue("Open Safari and the video or call, then try again.")
+        if mode.usesApp {
+            guard let app = client.running.first(where:{ callKey == nil || $0.processIdentifier == callKey?.pid }) else {
+                throw AudioIssue("Open \(client.name) and try again.")
             }
-            safari = app
+            target = app
             if mode == .meet {
                 let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String:true] as CFDictionary
-                guard AXIsProcessTrustedWithOptions(options) else {
-                    throw AudioIssue("Allow Accessibility for DiffData Write to check Meet’s mute and leave controls.")
+                guard automatic ? AXIsProcessTrusted() : AXIsProcessTrustedWithOptions(options) else {
+                    throw AudioIssue("Allow Accessibility to check call controls.")
                 }
-                reader = MeetReader(pid:app.processIdentifier)
+                reader = CallReader(client,pid:app.processIdentifier)
             }
-            guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            guard CGPreflightScreenCaptureAccess() || (!automatic && CGRequestScreenCaptureAccess()) else {
                 throw AudioIssue("Allow Screen & System Audio Recording for DiffData Write. Reopen if requested, then start again.")
             }
         }
         try Task.checkCancellation()
         if mode.usesMic {
             changed?("Checking microphone access…")
-            if AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
+            if !automatic && AVCaptureDevice.authorizationStatus(for:.audio) == .notDetermined {
                 _ = await AVCaptureDevice.requestAccess(for:.audio)
             }
             try Task.checkCancellation()
@@ -348,27 +322,29 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
                 throw AudioIssue("Allow Microphone for DiffData Write in Privacy & Security.")
             }
         }
-        let source = AudioInput { [weak self] result in
+        let source = AudioInput(client) { [weak self] result in
             guard let self, phase == .listening || phase == .preparing else { return }
             switch result {
-            case .failure(let issue): cancel(issue.message)
+            case .failure(let issue): failed = true; cancel(issue.message)
             case .success(let block): receive(block)
             }
         }
         input = source
-        if let safari {
-            changed?("Connecting to Safari audio…")
+        if let target {
+            changed?("Connecting to \(client.name) audio…")
             let content = try await SCShareableContent.excludingDesktopWindows(true,onScreenWindowsOnly:false)
             try Task.checkCancellation()
             guard let app = content.applications.first(where:{
-                $0.bundleIdentifier == "com.apple.Safari" && $0.processID == safari.processIdentifier
-            }), let display = content.displays.first else { throw AudioIssue("No Safari audio source found. Open a Safari window and retry.") }
+                $0.bundleIdentifier == client.bundleID && $0.processID == target.processIdentifier
+            }), let display = content.displays.first else { throw AudioIssue("No audio source found. Open a \(client.name) window and retry.") }
             if let reader {
-                let initial = await reader.read()
+                let initial = await reader.read().single
                 try Task.checkCancellation()
-                guard let initial else {
-                    throw AudioIssue("Couldn’t verify Meet controls. Select the joined call in Safari with English controls, or use Safari playback without the mic.")
+                guard let initial, callKey == nil || callKey?.call == initial.call else {
+                    if automatic { throw CallChanged() }
+                    throw AudioIssue("Couldn’t verify one joined call in \(client.name). Show its English mute and leave buttons, or use App playback without the mic.")
                 }
+                callKey = CallKey(app:client,pid:target.processIdentifier,call:initial.call)
                 gate = MeetGate(initial,at:Date())
             }
             // This is an allowlist. Never fall back to whole-system audio.
@@ -392,9 +368,12 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
             if Task.isCancelled { source.stopMicrophone(); throw CancellationError() }
         }
         if let reader {
-            let state = await reader.read()
+            let state = await reader.read().single
             try Task.checkCancellation()
-            guard let state, let gate, gate.sameCall(state) else { throw AudioIssue("The Meet call changed during setup. Start again.") }
+            guard let state, let gate, gate.sameCall(state) else {
+                if automatic { throw CallChanged() }
+                throw AudioIssue("The call changed during setup. Start again.")
+            }
             self.gate = MeetGate(state,at:Date())
         }
         listen()
@@ -408,16 +387,21 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
             while let self, !Task.isCancelled, phase == .listening {
                 do { try await Task.sleep(for:.milliseconds(mode == .meet ? 300 : 700)) } catch { return }
                 guard phase == .listening else { return }
-                if safari?.isTerminated == true { finish("Safari closed."); return }
+                if target?.isTerminated == true { finish("\(client.name) closed."); return }
                 if let reader {
-                    let next = await reader.read()
+                    guard AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() &&
+                          AVCaptureDevice.authorizationStatus(for:.audio) == .authorized else {
+                        cancel("Call access is unavailable. Audio stopped.")
+                        return
+                    }
+                    let next = await reader.read().single
                     guard phase == .listening else { return }
                     confirmMeet(next,at:Date())
                 }
                 let now = Date()
                 guard phase == .listening else { return }
                 if mode.usesMic && now.timeIntervalSince(lastBlock[.microphone] ?? began) > 5 {
-                    finish("The microphone stopped delivering audio."); return
+                    failed = true; finish("The microphone stopped delivering audio."); return
                 }
                 for (track,at) in lastBlock where now.timeIntervalSince(at) > 1 {
                     flush(track)
@@ -428,18 +412,38 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
     }
 
     func receive(_ block: AudioBlock) {
-        guard phase == .listening, mode.accepts(block.track), block.time >= began else { return }
+        guard phase == .listening, mode.accepts(block.track,app:client), block.time >= began else { return }
         lastBlock[block.track] = block.time
         if mode == .meet { gate?.hold(block) } else { accept(block) }
     }
     func confirmMeet(_ next: MeetState?, at time: Date) {
         guard phase == .listening, mode == .meet else { return }
+        // Some browsers rebuild the toolbar on a tab change. Discard the
+        // entire unverified interval. Resume only after checking the exact
+        // same call again, with fresh mute and speech boundaries.
+        if let since = lostControls {
+            if let next, next.call == callKey?.call, (0...4).contains(time.timeIntervalSince(since)) {
+                gate = MeetGate(next,at:time)
+                lostControls = nil
+                update()
+            } else if next != nil || !(0...4).contains(time.timeIntervalSince(since)) {
+                finish("Call ended or controls unavailable.")
+            }
+            return
+        }
         do {
             let open = gate?.unmuted == true
             let blocks = try gate?.confirm(next,at:time) ?? []
             if open && gate?.unmuted != true { flush(.microphone) }
             for block in blocks { accept(block) }
-        } catch { finish(error.localizedDescription) }
+        } catch {
+            if automatic && next == nil {
+                gate = nil
+                lostControls = time
+                flush(client.track); flush(.microphone)
+                update()
+            } else { finish(error.localizedDescription) }
+        }
     }
     private func accept(_ block: AudioBlock) {
         guard phase == .listening || phase == .finishing else { return }
@@ -449,16 +453,16 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
             recentPeak = max(recentPeak,peak)
             if peak > 0.0004 { heard[block.track] = block.time }
         } else if block.samples.contains(where:{ abs($0) > 0.008 }) { heard[block.track] = block.time }
-        let clips = block.track == .safari ? safariCuts.add(block.samples,at:block.time) : micCuts.add(block.samples,at:block.time)
+        let clips = block.track != .microphone ? playbackCuts.add(block.samples,at:block.time) : micCuts.add(block.samples,at:block.time)
         for clip in clips { enqueue(clip) }
     }
     private func flush(_ track: AudioOrigin.Track) {
-        let clip = track == .safari ? safariCuts.finish() : micCuts.finish()
+        let clip = track != .microphone ? playbackCuts.finish() : micCuts.finish()
         if let clip { enqueue(clip) }
     }
     private func enqueue(_ clip: SpeechClip) {
         guard phase != .ended else { return }
-        guard pending.count < 12 else { cancel("The recognizer fell behind. Transcription stopped. Try local Whisper."); return }
+        guard pending.count < 12 else { failed = true; cancel("The recognizer fell behind. Transcription stopped. Try local Whisper."); return }
         pending.append(clip)
         pump()
     }
@@ -477,32 +481,52 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
         let clip = pending.removeFirst()
         let done: (Result<String,AudioIssue>) -> Void = { [weak self] result in
             guard let self, phase != .ended else { return }
-            decoding = false
             switch result {
-            case .failure(let issue): cancel(issue.message); return
+            case .failure(let issue): failed = true; cancel(issue.message); return
             case .success(let text):
-                if let entry = clip.entry(text,session:id,engine:speech.engine), store?(entry) == true {
-                    saved += 1
-                    preview?("\(entry.source) · \(entry.text.prefix(150))")
-                }
+                let entry = clip.entry(text,session:id,engine:speech.engine,app:client)
+                if let entry, clip.track != .microphone, let speakers {
+                    labeling = Task { [weak self] in
+                        let speaker = await speakers.label(clip.samples)
+                        guard !Task.isCancelled else { return }
+                        self?.complete(entry,speaker:speaker)
+                    }
+                } else { complete(entry,speaker:nil) }
             }
-            pump()
         }
         #if TESTING
         if let simulatedDecoder { simulatedDecoder(clip,done); return }
         #endif
         speech.decode(clip,done:done)
     }
+    private func complete(_ value: Entry?, speaker: Int?) {
+        guard phase != .ended else { return }
+        labeling = nil
+        decoding = false
+        if var entry = value {
+            entry.audio?.speaker = speaker
+            if store?(entry) == true {
+                saved += 1
+                let label = speaker.map { "Speaker \($0) · " } ?? ""
+                preview?("\(entry.source) · \(label)\(entry.text.prefix(150))")
+            }
+        }
+        pump()
+    }
     private func update() {
         guard phase == .listening else { return }
+        if lostControls != nil {
+            changed?("Waiting for call controls. Discarding unverified audio…")
+            return
+        }
         func level(_ track: AudioOrigin.Track) -> String {
-            if track == .microphone && mode == .meet && gate?.unmuted != true { return "muted in Meet" }
+            if track == .microphone && mode == .meet && gate?.unmuted != true { return "muted in call" }
             if Date().timeIntervalSince(heard[track] ?? .distantPast) < 1.6 { return "hearing audio" }
             if Date().timeIntervalSince(lastBlock[track] ?? .distantPast) > 2 { return "waiting for input" }
             return "quiet"
         }
         var parts = [String]()
-        if mode.usesSafari { parts.append("Safari \(level(.safari))") }
+        if mode.usesApp { parts.append("\(client.name) \(level(client.track))") }
         if mode.usesMic {
             var state = level(.microphone)
             if micPeak != nil && (mode != .meet || gate?.unmuted == true) {
@@ -520,7 +544,7 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
         input?.stopMicrophone()
         input = nil
         if let stream { stream.stopCapture(completionHandler:nil) }
-        stream = nil; safari = nil; reader = nil; gate = nil
+        stream = nil; target = nil; reader = nil; gate = nil
     }
     // Explicit Finish drains accepted clips. A project pause, quit, interruption
     // or write failure invalidates both the queue and in-flight results instead.
@@ -535,9 +559,9 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
         changed?("Audio off · finishing the last speech segments…")
         if let finalReader, var finalGate {
             // Stop the devices first. Only release the last buffered interval
-            // if Safari still confirms the call and mute state at Finish.
+            // if the same app still confirms the call and mute state at Finish.
             monitor = Task { [weak self] in
-                let next = await finalReader.read()
+                let next = await finalReader.read().single
                 guard let self, phase == .finishing, !Task.isCancelled else { return }
                 if let blocks = try? finalGate.confirm(next,at:Date()) {
                     for block in blocks { accept(block) }
@@ -548,7 +572,7 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
     }
     private func drain() {
         guard phase == .finishing else { return }
-        flush(.safari); flush(.microphone)
+        flush(client.track); flush(.microphone)
         draining = true
         pump()
     }
@@ -556,14 +580,21 @@ private final class AudioInput: NSObject, SCStreamOutput, SCStreamDelegate, AVCa
         guard phase != .ended else { return }
         phase = .ended
         disconnect()
+        labeling?.cancel()
+        labeling = nil
+        speakers = nil
         speech.cancel()
         pending.removeAll()
-        safariCuts = SpeechCuts(.safari); micCuts = SpeechCuts(.microphone)
+        playbackCuts = SpeechCuts(client.track); micCuts = SpeechCuts(.microphone)
         preview?(nil)
         ended?(message)
     }
     #if TESTING
-    func useTestEngine(_ folder: URL) { speech.useTestEngine(folder) }
+    func useTestEngine(_ folder: URL) {
+        speech.useTestEngine(folder)
+        let url = folder.deletingLastPathComponent().appendingPathComponent("wespeaker.mlmodelc")
+        if mode == .meet, FileManager.default.fileExists(atPath:url.path) { speakers = CallSpeakers(url:url) }
+    }
     var simulatedDecoder: ((SpeechClip, @escaping (Result<String,AudioIssue>) -> Void) -> Void)?
     func simulate(at time: Date, meeting: MeetState? = nil) {
         began = time; phase = .listening

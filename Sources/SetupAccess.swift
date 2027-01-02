@@ -23,9 +23,10 @@ struct SetupAccess: Equatable {
 
     static func requirements(_ policy: Policy, preparing: AudioMode, whisper: Bool) -> [Kind] {
         let audio = policy.manualAudio == true
+        let preparing: AudioMode = policy.callApps.isEmpty ? preparing : .meet
         var steps = [Kind]()
         if policy.needsAccess || (audio && preparing == .meet) { steps.append(.accessibility) }
-        if policy.needsScreen || (audio && preparing.usesSafari) { steps.append(.screen) }
+        if policy.needsScreen || (audio && preparing.usesApp) { steps.append(.screen) }
         if audio && preparing.usesMic { steps.append(.microphone) }
         if audio && !whisper { steps.append(.speech) }
         return steps

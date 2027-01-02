@@ -23,7 +23,9 @@ REPO = HERE.parent
 APP = "DiffData Write.app"
 FILES = {"Info.plist", "_CodeSignature/CodeResources", "MacOS/DiffDataWrite",
          "Helpers/whisper-cli", "Resources/ggml-base.en.bin",
-         "Resources/Whisper-LICENSE.txt", "Resources/jfk.wav"}
+         "Resources/Whisper-LICENSE.txt", "Resources/jfk.wav", "Resources/WeSpeaker-LICENSE.txt"}
+SPEAKER_FILES = {"metadata.json", "model.mil", "analytics/coremldata.bin", "coremldata.bin", "weights/weight.bin"}
+FILES.update("Resources/wespeaker.mlmodelc/" + name for name in SPEAKER_FILES)
 
 
 def check(ok, message):
@@ -52,7 +54,7 @@ def validate(tree, rev):
     sources = git("ls-tree", "-r", "--name-only", rev, "Sources").decode().splitlines()
     check(set((tree / "Sources").glob("*.swift")) == {tree / n for n in sources if n.endswith(".swift")},
           "Unexpected Swift files in the release tree.")
-    for name in sources + ["start", "Info.plist", "setup-audio", "build.sh"]:
+    for name in sources + ["start", "Info.plist", "setup-audio", "setup-speakers", "build.sh"]:
         check((tree / name).read_bytes() == git("show", rev + ":" + name),
               "Uncommitted build input: " + name)
     manifest = (tree / "Info.plist").read_bytes()
@@ -73,6 +75,10 @@ def validate(tree, rev):
         for name, key in [("ggml-base.en.bin", "model_sha"), ("jfk.wav", "sample_sha")]:
             digest = sha(package.read(root + "Resources/" + name))
             check(key + "=" + digest in setup.splitlines(), "Invalid " + name)
+        speaker_setup = (tree / "setup-speakers").read_text().splitlines()
+        for name in SPEAKER_FILES:
+            digest = sha(package.read(root + "Resources/wespeaker.mlmodelc/" + name))
+            check("asset " + name + " " + digest in speaker_setup, "Invalid speaker model " + name)
         for name in ["MacOS/DiffDataWrite", "Helpers/whisper-cli"]:
             data = package.read(root + name)
             check(b"/Users/" not in data and b"/var/folders/" not in data,
@@ -85,7 +91,7 @@ def assemble(tree, dest, rev, version, number):
     payload = (tree / "build/DiffDataWrite.zip").read_bytes()
     source = git("archive", "--format=zip", "--prefix=DiffData-Write-" + version + "-Source/",
                  rev, "--", "Sources", "Tests", "Examples/Research-Focus.json", "Examples/Research-Write.json",
-                 "README.md", "Info.plist", "start", "build.sh", "setup-audio", "test.sh", "check-agents")
+                 "README.md", "Info.plist", "start", "build.sh", "setup-audio", "setup-speakers", "test.sh", "check-agents")
     values = dict(VERSION=version, BUILD=number,
                   START_SHA=sha(launcher), PACKAGE_SHA=sha(payload))
 

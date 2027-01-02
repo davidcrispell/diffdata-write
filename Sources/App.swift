@@ -121,9 +121,11 @@ struct WriteApp: App {
                     Button("Shared capture…") { show(); recorder.showingSharedSetup = true }
                 }
                 if let audio = recorder.audio {
-                    Text(recorder.audioStatus ?? audio.mode.rawValue)
-                    Button("Finish transcription") { audio.finish() }.disabled(audio.finishing)
+                    Text(recorder.audioStatus ?? audio.title)
+                    Button("Finish transcription") { recorder.finishAudio() }.disabled(audio.finishing)
                 } else if recorder.canTranscribe {
+                    if let status = recorder.callStatus { Text(status) }
+                    if recorder.canRetryCall { Button("Retry automatic calls") { recorder.retryCalls() } }
                     Button("Transcribe audio…") { show(); recorder.showingAudioSetup = true }
                 }
                 Divider()
@@ -141,11 +143,11 @@ struct WriteApp: App {
             Button(recorder.live ? (recorder.diagnosticMode ? "Stop test and quit" : "Pause and Quit") : "Quit DiffData Write") { quit() }
         } label: {
             if let shared = recorder.shared {
-                Label((recorder.audio == nil ? "Write · " : "Audio + ") +
+                Label((recorder.audio == nil ? "Write · " : "Transcribing + ") +
                       (shared.started ? "Capturing " : "Choose ") + shared.source.rawValue,
                       systemImage:shared.started ? "record.circle.fill" : "scope").labelStyle(.titleAndIcon)
             } else if let audio = recorder.audio {
-                Label("DiffData · " + audio.mode.rawValue, systemImage:"waveform.circle.fill").labelStyle(.titleAndIcon)
+                Label("Transcribing · " + audio.title, systemImage:"record.circle.fill").labelStyle(.titleAndIcon)
             } else {
                 Label("DiffData · " + recorder.modeLabel, systemImage: recorder.live ? "record.circle.fill" : recorder.mode == .paused ? "pause.circle" : "pencil.circle")
             }

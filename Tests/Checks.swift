@@ -4563,6 +4563,7 @@ private func cliProgressChecks() throws {
         try signalRecording(root)
         try signalDelayedActivity(root)
         try await speechChecks(root)
+        try await automaticCallChecks(root)
         try await localWhisperCheck(root)
         nativeSuggestions()
         localParagraphs()
@@ -6087,56 +6088,232 @@ private func audioFixture(_ format: AVAudioFormat, frames: Int) throws -> CMSamp
 
 // With ./setup-audio, exercise the real recognizer and Swift process pipes,
 // using whisper.cpp's public sample. No microphone, screen or project access.
+private final class CallFixture: NSObject, CallNode {
+    var role: String, label: String, address: String?
+    var children: [CallFixture]
+    var enabled = true, hidden = false
+    init(_ role: String, _ label: String = "", url: String? = nil, children: [CallFixture] = []) {
+        self.role = role; self.label = label; address = url; self.children = children
+    }
+    func attr(_ name: String) -> CFTypeRef? {
+        switch name {
+        case "AXChildren": return children as NSArray
+        case "AXEnabled": return enabled as NSNumber
+        case "AXHidden": return hidden as NSNumber
+        default: return nil
+        }
+    }
+    func string(_ name: String) -> String? {
+        name == "AXRole" ? role : name == "AXDescription" ? label : nil
+    }
+    func url(_ key: String) -> URL? { address.flatMap(URL.init(string:)) }
+}
+
+@MainActor private func automaticCallChecks(_ root: URL) async throws {
+    step("Joined windows in Chrome and Safari, automatic calls, mute, interruptions and speaker groups")
+    let path = "/abc-defg-hij", url = "https://meet.google.com" + path + "?authuser=1"
+    let open = MeetState(call:path,unmuted:true), muted = MeetState(call:path,unmuted:false)
+    for app in CallApp.primary {
+        var reader = CallWindows<CallFixture>(app)
+        let leave = CallFixture("AXButton","Leave call (⌘W)")
+        let mic = CallFixture("AXButton","Turn off microphone (⌘ + D)")
+        let page = CallFixture("AXWebArea",url:url,children:[mic,CallFixture("AXButton","Join now")])
+        let doc = app == .safari ? url : nil
+        let window = CallFixture("AXWindow",url:doc,children:[CallFixture("AXTabGroup",children:[page])])
+        let other = CallFixture("AXWindow","Meet",url:"https://example.org",children:[page])
+        check(reader.scan([other,window]) == .none,"a lobby or title does not start \(app.name)")
+        page.children.append(leave)
+        check(reader.scan([other,window]) == .joined(open),"see a joined \(app.name) call behind another window")
+        mic.label = "Turn on microphone (⌘ + D)"
+        check(reader.scan([window,other]) == .joined(muted),"refresh the \(app.name) mute action on the cached controls")
+        page.hidden = true
+        check(reader.scan([window]) == .none,"a cached hidden page cannot keep recording")
+        page.hidden = false
+        check(reader.scan([window]) == .joined(muted),"a visible selected page can recover")
+        mic.enabled = false
+        check(reader.scan([window]) == .none,"disabled mic is not a control")
+        mic.enabled = true
+        page.address = "https://meet.google.com.invalid" + path
+        check(reader.scan([window]) == .none,"discard cached controls after navigation")
+        page.address = url
+        let nested = CallFixture("AXWebArea",url:url,children:[mic,leave])
+        page.children = [nested,CallFixture("AXStaticText","Leave call")]
+        check(reader.scan([window]) == .none,"ignore iframe controls and text")
+        page.children = [mic,leave]
+        let second = CallFixture("AXWindow",url:doc,children:[nested])
+        check(reader.scan([window,second]) == .multiple,"simultaneous \(app.name) calls stop automatic selection")
+        window.address = "https://meet.google.com/xyz-wxyz-xyz"
+        check(reader.scan([window]) == .none,"window and document must agree")
+    }
+    for client in CallApp.allCases where !client.browser {
+        var reader = CallWindows<CallFixture>(client)
+        let window = CallFixture("AXWindow",children:[CallFixture("AXButton","Mute")])
+        check(reader.scan([window]) == .none,"one native action alone cannot start \(client.name)")
+        let end = client == .discord ? "Disconnect" : client == .slack ? "Leave huddle" : "End call"
+        window.children.append(CallFixture("AXButton",end))
+        check(reader.scan([window]).single?.unmuted == true,"pair of \(client.name) controls")
+    }
+    let generic = CallFixture("AXWindow",children:[CallFixture("AXButton","Mute"),CallFixture("AXButton","Leave")])
+    var slack = CallWindows<CallFixture>(.slack)
+    check(slack.scan([generic]) == .none,"ordinary Slack channel actions do not identify a huddle")
+    let base = root.appendingPathComponent("automatic-calls")
+    let r = Recorder(options:Options(),base:base,simulated:true)
+    r.appear()
+    r.policy = Options(["--prompts-only"]).policy
+    r.policy.tools = []; r.policy.manualAudio = true
+    check(r.policy.callApps.isEmpty && r.mayStart,"manual audio alone never opts into call detection")
+    r.selectCallApp(.chrome,on:true); r.selectCallApp(.safari,on:true)
+    check(!r.mayStart && r.accessChecklist == [.accessibility,.screen,.microphone],"automatic calls require ready inputs")
+    let shared = try SetupFile.parse(SetupFile.data(name:"Call setup",policy:r.policy))
+    check(shared.offered.manualAudio == true && shared.offered.callApps.isEmpty,"shared setup cannot enable automatic calls")
+    r.simulateAccess(true,screen:true)
+    r.simulateAudioAccess(SetupAccess(microphone:.available,whisper:true))
+    try render(r,"calls-setup")
+    r.confirmSetup()
+    check(r.live && r.callStatus != nil && r.audio == nil,"watch only in a live opted-in project")
+    let chrome = CallKey(app:.chrome,pid:101,call:path)
+    let safari = CallKey(app:.safari,pid:102,call:path)
+    let other = CallKey(app:.zoom,pid:103,call:"other")
+    func poll(_ keys: [CallKey]) { r.detectCalls(keys); r.detectCalls(keys) }
+    poll([other]); poll([chrome,safari])
+    r.detectCalls([chrome]); r.detectCalls([chrome],ambiguous:true); r.detectCalls([chrome])
+    check(r.audio == nil,"ignore unselected apps, ambiguous observations and a single match")
+    r.detectCalls([chrome])
+    guard let call = r.audio else { check(false,"Chrome auto-started"); return }
+    check(call.automatic && call.client == .chrome && call.callKey == chrome,"pin the app, process and call")
+    poll([safari])
+    check(r.audio === call,"a second client cannot take over")
+    let now = Date()
+    func at(_ offset: Double) -> Date { now.addingTimeInterval(offset) }
+    let samples = [Float](repeating:0.1,count:8_000)
+    func block(_ track: AudioOrigin.Track, _ offset: Double) -> AudioBlock {
+        AudioBlock(track:track,time:at(offset),samples:samples)
+    }
+    call.simulate(at:now,meeting:muted)
+    try render(r,"calls-live")
+    call.simulatedDecoder = { clip,done in done(.success(clip.track == .application ? "Question." : "Answer.")) }
+    call.receive(block(.microphone,0)); call.receive(block(.application,0)); call.receive(block(.safari,0))
+    call.confirmMeet(open,at:at(0.5))
+    call.receive(block(.microphone,0.5)); call.confirmMeet(nil,at:at(1))
+    call.receive(block(.application,1)); call.receive(block(.microphone,1))
+    check(r.audio === call && r.entries.count == 1 && r.entries.first?.audio?.application == .chrome,
+          "a lost toolbar drops pending and new audio, preserves verified Chrome speech only")
+    call.confirmMeet(open,at:at(1.6))
+    call.receive(block(.microphone,1.6)); call.confirmMeet(open,at:at(2.1))
+    r.finishAudio()
+    check(r.audio == nil && r.entries.count == 2 && r.included.isEmpty &&
+          r.entries.first?.audio?.track == .microphone && r.entries.first?.startedAt == at(1.6),
+          "recovery begins with fresh mic boundaries, both tracks excluded")
+    poll([]); poll([chrome])
+    check(r.canRetryCall && r.audio == nil,"Finish is sticky across a temporary loss of controls")
+    r.retryCalls(); poll([chrome])
+    r.audio?.simulate(at:now,meeting:open)
+    r.audio?.confirmMeet(nil,at:at(0.3)); r.audio?.confirmMeet(nil,at:at(4.5))
+    check(r.audio == nil && !r.canRetryCall,"long loss ends cleanly and rearms")
+    poll([safari])
+    check(r.audio?.callKey == safari,"automatic Safari start after Chrome")
+    r.audio?.simulate(at:now,meeting:open)
+    r.audio?.confirmMeet(MeetState(call:"another",unmuted:true),at:at(0.3))
+    check(r.audio == nil,"changing rooms stops the old session immediately")
+    r.startAudio(.safari,consent:true,client:.chrome)
+    poll([safari])
+    check(r.audio?.mode == .safari && r.audio?.automatic == false,"manual playback has priority")
+    r.finishAudio(); r.simulateAccess(true,screen:false); poll([safari])
+    check(r.audio == nil,"missing access blocks new sessions")
+    r.simulateAccess(true,screen:true); poll([chrome])
+    let pending = r.audio
+    var deliver: ((Result<String,AudioIssue>) -> Void)?
+    pending?.simulatedDecoder = { _,done in deliver = done }
+    pending?.simulate(at:now,meeting:open)
+    pending?.receive(block(.application,0)); pending?.confirmMeet(open,at:at(0.5))
+    pending?.confirmMeet(nil,at:at(0.9))
+    r.pause(); poll([safari]); deliver?(.success("Delayed text."))
+    check(deliver != nil && r.audio == nil && r.entries.count == 2 && r.callStatus == nil,"Pause cancels detection and pending results")
+    let restored = Recorder(options:Options(),base:base,simulated:true)
+    check(restored.policy.callApps == [.chrome,.safari] && !restored.live && restored.entries.count == 2,
+          "local project preserves call choices and paused state")
+    r.start(); poll([safari]); check(r.audio?.client == .safari,"resume re-arms detection")
+    r.configure(); poll([chrome])
+    check(r.audio == nil && r.callStatus == nil,"Configure stops all audio")
+    r.selectCallApp(.chrome,on:false); r.selectCallApp(.safari,on:false); r.confirmSetup()
+    poll([safari]); poll([chrome])
+    check(r.live && r.audio == nil && r.callStatus == nil,"clearing automatic clients keeps manual-only setup")
+    r.pause()
+    var groups = SpeakerGroups()
+    check(groups.assign([0,0]) == nil && groups.assign([.nan,0]) == nil,"ignore invalid voice samples")
+    check(groups.assign([1,0]) == 1 && groups.assign([0,2]) == 2 && groups.assign([1,0.05]) == 1,"consistent anonymous labels")
+    check(groups.assign([1,1]) == nil && groups.assign([1]) == nil,"ambiguous or malformed speakers stay unknown")
+    var fresh = SpeakerGroups()
+    check(fresh.assign([0,2]) == 1,"labels have no identity across sessions")
+}
+
 @MainActor private func localWhisperCheck(_ root: URL) async throws {
     let folder = URL(fileURLWithPath:FileManager.default.currentDirectoryPath).appendingPathComponent("build/audio-engine")
     guard FileManager.default.fileExists(atPath:folder.path) else {
         print("   Real Whisper check skipped (run ./setup-audio to enable).")
         return
     }
-    step("Real Whisper recognition through the Safari and microphone paths")
+    step("Real Whisper and per-call speaker labeling with Chrome, Safari and microphone samples")
     let source = try AVAudioFile(forReading:folder.appendingPathComponent("jfk.wav"))
     check(source.processingFormat.sampleRate == 16000 && source.processingFormat.channelCount == 1,"speech test format")
     let buf = AVAudioPCMBuffer(pcmFormat:source.processingFormat,frameCapacity:AVAudioFrameCount(source.length))!
     try source.read(into:buf)
     let samples = Array(UnsafeBufferPointer(start:buf.floatChannelData![0],count:Int(buf.frameLength)))
-    let r = Recorder(options:Options(),base:root.appendingPathComponent("speech-integration"),simulated:true)
-    r.appear()
-    r.policy = Options(["--prompts-only"]).policy
-    r.policy.tools = []; r.policy.manualAudio = true
-    r.confirmSetup()
-    let time = Date()
-    let joined = MeetState(call:"local-fixture",unmuted:true)
-    r.startAudio(.meet,consent:true)
-    let call = r.audio!
-    call.simulate(at:time,meeting:joined)
-    call.useTestEngine(folder)
-    for offset in stride(from:0,to:samples.count,by:4800) {
-        let t = time.addingTimeInterval(Double(offset)/16000)
-        let part = Array(samples[offset..<min(offset+4800,samples.count)])
-        // Switch tracks at the pause. Attenuate the microphone by 40 dB.
-        call.receive(AudioBlock(track:offset < 48000 ? .safari : .microphone,time:t,
-                               samples:offset < 48000 ? part : part.map { $0 * 0.01 }))
-        call.confirmMeet(joined,at:time.addingTimeInterval(Double(offset+4800)/16000))
-    }
-    call.finish()
-    let deadline = Date().addingTimeInterval(25)
-    while r.audio != nil && Date() < deadline { try await Task.sleep(for:.milliseconds(40)) }
-    check(r.audio == nil && r.entries.count >= 2 && r.included.isEmpty,"real recognizer drains, default exclusion applies")
-    let playback = r.entries.reversed().filter { $0.audio?.track == .safari }.map(\.text).joined(separator:" ").lowercased()
-    let mic = r.entries.reversed().filter { $0.audio?.track == .microphone }.map(\.text).joined(separator:" ").lowercased()
-    check(playback.contains("fellow americans") && mic.contains("your country") &&
-          !mic.contains("fellow americans") && !playback.contains("your country"),"recover distinct phrases in the correct tracks")
-    check(r.entries.allSatisfy { $0.audio?.engine == .whisper && $0.audio?.session == call.id },"Whisper and session metadata survive")
-    print("   Real speech · Safari \(playback.debugDescription) · Mic \(mic.debugDescription) · \(String(format:"%.2f",Date().timeIntervalSince(time)))s")
-    r.reviewing = true
-    try render(r,"audio-review")
-    r.select([])
-    let output = root.appendingPathComponent("speech-export.jsonl")
-    check(r.finishExport(to:output),"real speech in project export")
-    if let raw = try? Data(contentsOf:output) {
-        let rows = raw.split(separator:10)
-        check(rows.count == r.entries.count && rows.allSatisfy { String(decoding:$0,as:UTF8.self).contains("whisper_base_en") },
-              "all real speech records export once")
+    for client in CallApp.primary {
+        let r = Recorder(options:Options(),base:root.appendingPathComponent("speech-integration-" + client.rawValue),simulated:true)
+        r.appear()
+        r.policy = Options(["--prompts-only"]).policy
+        r.policy.tools = []; r.policy.manualAudio = true
+        r.selectCallApp(client,on:true)
+        r.simulateAccess(true,screen:true)
+        r.simulateAudioAccess(SetupAccess(microphone:.available,whisper:true))
+        r.confirmSetup()
+        let time = Date()
+        let key = CallKey(app:client,pid:101,call:"/abc-defg-hij")
+        let joined = MeetState(call:key.call,unmuted:true)
+        r.detectCalls([key]); r.detectCalls([key])
+        guard let call = r.audio else { check(false,"verified call should start"); continue }
+        call.simulate(at:time,meeting:joined)
+        call.useTestEngine(folder)
+        for offset in stride(from:0,to:samples.count,by:4800) {
+            let t = time.addingTimeInterval(Double(offset)/16000)
+            let part = Array(samples[offset..<min(offset+4800,samples.count)])
+            // Switch tracks at the pause. Attenuate the microphone by 40 dB.
+            call.receive(AudioBlock(track:offset < 48000 ? client.track : .microphone,time:t,
+                                   samples:offset < 48000 ? part : part.map { $0 * 0.01 }))
+            call.confirmMeet(joined,at:time.addingTimeInterval(Double(offset+4800)/16000))
+        }
+        r.finishAudio()
+        let deadline = Date().addingTimeInterval(25)
+        while r.audio != nil && Date() < deadline { try await Task.sleep(for:.milliseconds(40)) }
+        check(r.audio == nil && r.entries.count >= 2 && r.included.isEmpty,"real recognizer drains, default exclusion applies")
+        let playback = r.entries.reversed().filter { $0.audio?.track == client.track }.map(\.text).joined(separator:" ").lowercased()
+        let mic = r.entries.reversed().filter { $0.audio?.track == .microphone }.map(\.text).joined(separator:" ").lowercased()
+        check(playback.contains("fellow americans") && mic.contains("your country") &&
+              !mic.contains("fellow americans") && !playback.contains("your country"),"recover distinct phrases in the correct tracks")
+        check(r.entries.allSatisfy { $0.audio?.engine == .whisper && $0.audio?.session == call.id },"Whisper and session metadata survive")
+        print("   Real speech · \(client.name) \(playback.debugDescription) · Mic \(mic.debugDescription) · \(String(format:"%.2f",Date().timeIntervalSince(time)))s")
+        let hasSpeakers = FileManager.default.fileExists(atPath:folder.deletingLastPathComponent().appendingPathComponent("wespeaker.mlmodelc").path)
+        if hasSpeakers {
+            check(r.entries.contains { $0.audio?.track == client.track && $0.audio?.speaker == 1 } &&
+                  r.entries.allSatisfy { $0.audio?.track != .microphone || $0.audio?.speaker == nil },
+                  "anonymous remote speaker estimate and distinct local mic")
+        }
+        r.reviewing = true
+        try render(r,"audio-review-" + client.rawValue)
+        r.select([])
+        let output = root.appendingPathComponent("speech-export-" + client.rawValue + ".jsonl")
+        check(r.finishExport(to:output),"real speech in project export")
+        if let raw = try? Data(contentsOf:output) {
+            let rows = raw.split(separator:10)
+            let exported = String(decoding:raw,as:UTF8.self)
+            check(!exported.contains("abc-defg-hij") && !exported.contains("embedding") &&
+                  (!hasSpeakers || exported.contains("\"speaker\":1")) &&
+                  (client != .chrome || exported.contains("\"application\":\"chrome\"")),
+                  "only track, application and speaker metadata go out with the text")
+            check(rows.count == r.entries.count && rows.allSatisfy { String(decoding:$0,as:UTF8.self).contains("whisper_base_en") },
+                  "all real speech records export once")
+        }
     }
 }
 

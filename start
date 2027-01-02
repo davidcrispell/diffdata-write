@@ -72,13 +72,13 @@ needs_build() {
     # unzip -Z returns success even when only one of several patterns matched.
     local contents part
     contents="$(/usr/bin/unzip -Z1 "$payload" 2>/dev/null)" || return 0
-    for part in Helpers/whisper-cli Resources/ggml-base.en.bin Resources/Whisper-LICENSE.txt Resources/jfk.wav; do
+    for part in Helpers/whisper-cli Resources/ggml-base.en.bin Resources/Whisper-LICENSE.txt Resources/jfk.wav Resources/wespeaker.mlmodelc/weights/weight.bin Resources/WeSpeaker-LICENSE.txt; do
         /usr/bin/grep -Fxq "$bundle/Contents/$part" <<< "$contents" || return 0
     done
     return 1
 }
 if needs_build; then
-    echo 'Preparing DiffData Write with offline English Whisper…'
+    echo 'Preparing DiffData Write with Whisper and local speaker labels…'
     ./build.sh
 fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/diffdata-write.XXXXXX")"
@@ -88,8 +88,9 @@ source_app="$work/$bundle"
 verify_bundle() {
     local contents="$1/Contents"
     if [[ ! -x "$contents/Helpers/whisper-cli" || ! -s "$contents/Resources/ggml-base.en.bin" ||
-          ! -s "$contents/Resources/Whisper-LICENSE.txt" || ! -s "$contents/Resources/jfk.wav" ]]; then
-        echo 'Whisper is incomplete. Run ./build.sh to prepare a fresh package.' >&2
+          ! -s "$contents/Resources/Whisper-LICENSE.txt" || ! -s "$contents/Resources/jfk.wav" ||
+          ! -s "$contents/Resources/wespeaker.mlmodelc/weights/weight.bin" || ! -s "$contents/Resources/WeSpeaker-LICENSE.txt" ]]; then
+        echo 'Offline audio models are incomplete. Run ./build.sh to prepare a fresh package.' >&2
         exit 1
     fi
     /usr/bin/codesign --verify --deep --strict -R='identifier "org.diffdata.write"' "$1"

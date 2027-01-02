@@ -1,6 +1,6 @@
 # DiffData Write for macOS
 
-Capture selected writing and coding sessions locally. Review the records
+Capture selected writing, coding sessions and call transcripts locally. Review the records
 before exporting them.
 
 **Google Docs OCR, Apple Notes, Pages, and TextEdit are experimental.**
@@ -21,8 +21,9 @@ If you already have the project, pause and quit Write, then run
 an internet connection. Install Xcode Command Line Tools with
 `xcode-select --install` if macOS requests them.
 
-The installer builds Whisper, bundles its English model, and transcribes
-a public speech sample before replacing a working app. It downloads a
+The installer builds Whisper and bundles English transcription and local
+speaker labeling. It transcribes a public speech sample before replacing a
+working app. It downloads a
 temporary, checksum-verified CMake if needed. No Homebrew, Python package
 installation or microphone access is needed for this check. Later launches
 use the installed app in `~/Applications`. A locally signed update may need
@@ -64,7 +65,7 @@ name and save the JSON. Share it directly with participants. Anyone can
 edit a file, so check its origin and review the choices before starting.
 Files contain source identifiers and may reveal custom hostnames and app
 IDs. They leave out local paths, writing, login settings, permissions,
-earlier ChatGPT history access and export selections.
+earlier ChatGPT history access, automatic call choices and export selections.
 
 - [Research-Write.json](Examples/Research-Write.json) offers Docs, Signal, Slack,
   ChatGPT, Claude, both coding CLIs, replies and manual audio sessions.
@@ -87,8 +88,9 @@ Desktop chat history always needs a separate local choice.
 
 ## Set up permissions
 
-1. Select sources. For **Safari and voice transcripts**, choose **Prepare
-   access for** and select Meet, Safari playback or mic only.
+1. Select sources. For **Call and voice transcripts**, select the apps
+   where calls should start automatically. For manual sessions only, leave
+   the apps unchecked and choose a mode under **Prepare access for**.
 2. Click **Set up permissions…**. Allow the requested access in macOS and
    return to Write after each step. The guide skips existing grants and
    combines shared requests. If macOS asks you to reopen Write, the setup
@@ -102,13 +104,13 @@ Desktop chat history always needs a separate local choice.
 | CLI prompts only | None |
 | App or browser fields | Accessibility |
 | Google Docs OCR (experimental) | Accessibility and Screen Recording |
-| Safari playback | Screen & System Audio Recording |
-| Google Meet in Safari | Accessibility, Screen & System Audio Recording and Microphone |
+| App playback | Screen & System Audio Recording |
+| Voice call, including Google Meet in Chrome or Safari | Accessibility, Screen & System Audio Recording and Microphone |
 | Mic only | Microphone |
 
 Some macOS versions call Accessibility **Device Control and Data Access**.
-You can defer audio permissions until your first session. Granting access leaves audio
-off. Use **Transcribe audio…** to confirm consent and start each session.
+Manual sessions can request access when you start them. Automatic calls
+require access at setup and only run during an active project.
 
 ## Shared capture (experimental)
 
@@ -183,23 +185,65 @@ the project.
 Review Signal entries under **Review records**. A field clearing ends a
 draft. JSONL keeps the source as `Signal` and leaves submission unconfirmed.
 Incoming messages require the separate **Shared capture…** workflow above.
-The recorder does not collect Signal call audio or open a message database.
+Selecting Signal for writing does not enable its separate call option.
 
-## Safari and Google Meet transcription
+## Google Meet in Chrome and Safari
 
-The normal installation includes offline English Whisper. To verify
-the local build cache again, run `./setup-audio --check` in the repository.
+1. Get everyone’s agreement before using call transcription. Write displays
+   the recording state on this Mac only. It sends no participant notice.
+2. Open **Configure… → Call and voice transcripts**. Under **Auto-start on
+   calls**, select **Meet in Chrome**, **Meet in Safari** or both. **Select all**
+   and imported setup files leave automatic calls off on a fresh project.
+3. Complete **Set up permissions…** if shown, then choose **Start project**
+   or **Save and resume**. Look for **Watching for joined calls**.
+4. Join one Google Meet with English controls. Use a separate window and
+   leave the Meet tab selected there. You can work in other windows and apps.
+   Wait for **Transcribing** and check the mic indicator. All audible tabs
+   of the chosen browser can be included. Mute unrelated tabs and use headphones.
+5. Leave the call to finish automatically, or choose **Finish transcription**
+   to save the last verified words and suppress that call. **Retry automatic
+   calls** clears the suppression. **Pause** stops capture immediately and
+   discards unfinished audio. Resuming reactivates the watcher.
+6. Open **Review records**. Speech starts excluded. Check the text and
+   estimated speaker numbers before including any segments in a local export.
 
-Enable **Safari and voice transcripts** in Configure. Resume the project
-and choose **Transcribe audio…** for each session. Choose **Safari playback**,
-**Google Meet in Safari** or **Mic only**. Mute other Safari tabs and get
-everyone’s consent. Keep the joined Meet tab selected for call transcription. Other people you hear
-are on the Safari track. Write records your microphone on a separate track
-when unmuted. It does not identify individual remote speakers.
+Write checks the Meet address plus the leave and microphone controls. A
+lobby alone will not trigger it. If the controls disappear, Write drops
+unverified audio. A short interruption can resume in the same session.
+Longer interruptions end the session, with automatic detection still on.
+The default mic is a separate track. Mic audio is discarded when muted,
+subject to polling delay. The device stays open during mute. Use Finish
+or Pause before speaking privately.
 
-Choose **Finish transcription** to keep the last phrase. Transcripts start
-excluded from exports. Check them in **Review records** before including them.
-See [setup, permissions and live checks](Tests/SafariAudio.md).
+For manual recording, choose **Transcribe audio…** and select **Voice call**,
+**App playback** (no mic) or **Mic only** (independent of call mute).
+**Other call apps** is experimental. Each needs recognizable English call
+controls. Current options include Meet in Edge, Brave, Arc and Firefox,
+plus Zoom, Teams, Slack, Discord, Signal and FaceTime.
+
+Whisper transcribes English locally. WeSpeaker estimates anonymous numbers
+for remote voices, one per speech segment. Short turns may be unlabeled.
+Overlapping voices, echoes and fast speaker changes can cause errors.
+Numbers reset per session. No voice profiles, participant list, meeting
+address or audio files are saved by call transcription.
+See [audio checks and troubleshooting](Tests/SafariAudio.md).
+
+## Proposed AIS data collection Drive
+
+This build only exports locally. Keep the Drive restricted to the people
+responsible for the collection. A future version could work as follows.
+
+1. Give each contributor a private destination. Test isolation with dummy
+   files and two accounts. A contributor should never see another folder.
+2. After local review and export, offer **Send this export** with the
+   destination and selected record count. Queue only that final JSONL.
+   Never sync a project directory, drafts, excluded records or audio.
+3. Send through a service that can deposit into the assigned folder. Keep
+   shared Drive credentials out of the app. Deduplicate retries using an
+   export ID and checksum. Show pending, sent or failed status and a receipt.
+4. Let the contributor cancel a pending upload or request deletion using
+   the receipt. Agree on retention before enabling delivery. Make automatic
+   delivery after reviewed export a separate opt-in.
 
 ## ChatGPT desktop replies
 

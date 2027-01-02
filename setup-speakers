@@ -1,0 +1,34 @@
+#!/bin/bash
+# Immutable, verified Core ML assets. No downloads from the running application.
+set -euo pipefail
+cd "$(dirname "$0")"
+umask 077
+mkdir -p build
+dest="$PWD/build/wespeaker.mlmodelc"
+base=https://huggingface.co/aufklarer/WeSpeaker-ResNet34-LM-CoreML/resolve/b358f33f9e268a15aaf4aae0d4e747b82a8499e6/wespeaker.mlmodelc
+if [[ -e "$dest" || -L "$dest" ]]; then
+    [[ -d "$dest" && ! -L "$dest" ]] || exit 1
+    out="$dest"
+else
+    out="$(mktemp -d "$PWD/build/.speakers.XXXXXX")"
+    trap 'rm -rf "$out"' EXIT
+    mkdir "$out/weights" "$out/analytics"
+fi
+asset() {
+    local file="$out/$1"
+    if [[ "$out" != "$dest" ]]; then
+        /usr/bin/curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --connect-timeout 15 --retry 2 -o "$file" "$base/$1"
+    fi
+    if [[ ! -f "$file" || -L "$file" || "$(/usr/bin/shasum -a 256 < "$file" | /usr/bin/awk '{print $1}')" != "$2" ]]; then
+        echo "Invalid speaker model file $1. Move build/wespeaker.mlmodelc aside and retry." >&2
+        exit 1
+    fi
+}
+asset metadata.json 885d8e956a649e79a099e35acf367021c86091e321ebef26e2ad9d89c3ff757f
+asset model.mil e1f3d6188067607d5e91aa5004aeffb35c9f367b85628eff2e87c59ac5c379f2
+asset analytics/coremldata.bin f22f984e4419ebc6682dbe6a2ce990c876144eb6e43e9e4843b92917bdcd5ba7
+asset coremldata.bin bf152705e26efe04fac84bc332c395443d4b5c4cc1b2891ffd5e274e53b365b2
+asset weights/weight.bin 6dba18a57a81b1e872802ca4def29541bb7900ccff430d9b2040092cadd7d688
+if [[ "$out" != "$dest" ]]; then mv "$out" "$dest"; trap - EXIT; fi
+echo 'Local speaker model verified.'

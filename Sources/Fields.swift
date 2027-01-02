@@ -35,9 +35,11 @@ struct Policy: Codable, Equatable {
     var slackWeb = true
     var vision = true
     var tools = Set(Tool.allCases)
-    // This only allows a project with no writing sources. No audio source,
-    // grant or recording intent is restored from project settings.
+    // "audio" in a portable setup only enables the manual controls. Automatic
+    // calls are selected explicitly on this Mac, separately for each project.
     var manualAudio: Bool?
+    var automaticCalls: Set<CallApp>?
+    var callApps: Set<CallApp> { manualAudio == true ? automaticCalls ?? [] : [] }
     // Older projects did not authorize local session event files.
     var sessionEvents: Bool?
     // An absent choice in an existing project never opts it in.

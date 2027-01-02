@@ -1,39 +1,70 @@
-# Transcribing Safari, Google Meet and the microphone
+# Call transcription, app playback and the microphone
 
-1. Choose **Configure** and check **Safari and voice transcripts**. For
-   audio alone, clear the writing sources first. Choose a mode under
-   **Prepare access for**, click **Set up permissions…**, then start or
-   resume the project. The guide does not open an audio input.
-2. Choose **Transcribe audio…** in the project or menu bar. Pick a source,
-   check that everyone agrees, then choose **Start transcription**.
-3. Allow the requested macOS permissions for DiffData Write. If macOS asks
-   for a relaunch, reopen Write and start a new transcription.
-4. Check the input indicators and the latest words. Choose **Finish
-   transcription** to keep the final phrase. Pausing or stopping the project,
-   quitting or suspending capture discards unfinished audio. Resuming the
-   project never restarts a microphone or Safari session.
-5. **Review records** shows timestamped transcript segments. They start
-   excluded from JSONL. Select individual segments or **Include transcripts**
-   after checking the text. **Select all** also includes transcripts.
+## First run with Google Meet
+
+Use the standard Write build on macOS 14 or later. The prebuilt Apple
+silicon ZIP includes both models. Extract the whole ZIP and double-click
+**Install.command**. From the matching source checkout, run `./start`.
+
+1. Get the participants’ agreement before enabling automatic calls. Write
+   displays status on your own Mac. It does not notify anyone else.
+2. In **Configure…**, select **Call and voice transcripts**, then **Meet in
+   Chrome** or **Meet in Safari**. For an audio-only demonstration, clear
+   the other sources. Use **Set up permissions…**, then **Start project**
+   or **Save and resume**. Expect **Watching for joined calls**.
+3. Open a solo Meet in its own window. Keep the Meet tab selected there
+   and mute unrelated tabs in the same browser. The pre-join screen should
+   leave the watcher idle. Join and wait a few seconds for **Transcribing**.
+4. Start muted and wait for **Mic muted in call**. Say “Grey stones on
+   the beach.” Unmute, wait for the indicator to change, then say “Blue
+   kites fly over the river.” Only the second sentence should appear.
+5. Switch to another app for a minute while speaking. Return to Meet and
+   leave the call. Check that the watcher returns and the final confirmed
+   phrases arrive in **Review records**. Repeat with the other browser.
+6. For a separate test, choose **Finish transcription** while still in the
+   call. This saves confirmed segments and suppresses the same call. Use
+   **Retry automatic calls** to clear that choice. **Pause** immediately
+   discards unfinished audio. Resume reactivates automatic detection.
+7. Check the text, timing and estimated speakers. Transcripts start
+   excluded from JSONL. Select segments or **Include transcripts** after
+   review. **Select all** also includes transcripts. Export ends the project.
+
+## Other recording methods
+
+Leave all automatic apps unchecked to start every session manually.
+Use **Transcribe audio…** in the project or menu bar, select the mode
+and app, confirm consent, then choose **Start transcription**.
 
 | Source | Captured audio | Required access |
 | --- | --- | --- |
-| Safari playback | All audible Safari tabs and windows. Finish manually. | Screen & System Audio Recording |
-| Google Meet in Safari | Safari playback and the Mac’s default mic on separate tracks | Screen & System Audio Recording, Microphone and Accessibility |
+| App playback | All audible windows of the selected app. Finish manually. | Screen & System Audio Recording |
+| Voice call | App audio and the Mac’s default mic on separate tracks | Screen & System Audio Recording, Microphone and Accessibility |
 | Mic only | Default mic only, independent of call mute buttons | Microphone |
 
-**Mute other Safari tabs and use headphones.** Apple’s
-[ScreenCaptureKit filter](https://developer.apple.com/videos/play/wwdc2022/10155/?time=276)
-selects the Safari application. Write registers only an audio output. The
-two tracks identify audio sources. They do not identify individual speakers. The Mac’s default input
-can differ from the microphone selected in Meet. Speakers can echo into the mic.
+**Other call apps** offers experimental support for Meet in Edge, Brave,
+Arc and Firefox, and for Zoom, Teams, Slack, Discord, Signal and FaceTime.
+These require accessible English actions for mute and leave in one window.
+Use manual app playback when the controls cannot be verified and only
+remote audio is needed.
 
-For Meet, join a call with English controls first and keep that tab selected
-in Safari. You can switch apps. Write checks the meeting address and the
-microphone and leave buttons through Accessibility. It discards mic audio
-while Meet reports muted and ends the session if it loses the call. This
-is a periodic check. Very quick mute changes can be missed. The mic device
-remains open during mute. Finish before speaking privately.
+## What can cause gaps
+
+The watcher looks for one call on two successive scans. For a browser
+it requires a top-level meet.google.com room plus the mic and leave
+buttons. A title, URL or active microphone by itself cannot trigger it.
+It can follow the selected tab in another window even while you work
+elsewhere. Switching tabs in that window or hiding controls may make
+the call unverifiable. Write drops audio across that gap. It can resume
+in the same session within four seconds if the same call returns.
+A longer gap ends that session. A new verified call can start another.
+Manual call sessions end on loss of controls.
+
+Apple’s [ScreenCaptureKit filter](https://developer.apple.com/videos/play/wwdc2022/10155/?time=276)
+selects the app, so other audible tabs in it may also be transcribed.
+Write registers only the audio output. Use headphones to reduce echo.
+The default mic may differ from the one selected in Meet. Write discards
+mic audio during detected mute, but the device stays open and polling
+can miss quick changes. Finish or pause before speaking privately.
 
 The mic meter shows the strongest recent signal in dBFS. Values closer to
 zero are louder. On an unmuted input, **no signal** means the last interval
@@ -44,9 +75,12 @@ settings change. The peak for the whole session is visible on Finish.
 
 Speech runs locally in English. Short pauses produce segments, with a
 14-second limit during continuous speech. Audio buffers are transient.
-Write saves text, approximate times, a random session ID, source track and
-engine. It saves no audio file, meeting URL or participant list. Review
-names, numbers and overlapping voices carefully.
+Write saves text, approximate times, a random session ID, source track,
+engine and optional speaker number. It saves no audio file, voice profile,
+meeting URL or participant list as part of transcription. The speaker model
+assigns a number to the dominant remote voice in a segment when possible.
+It can miss fast changes, short turns and overlapping speakers. It cannot
+supply participant names. Numbers reset per transcription session.
 
 ## Build and test offline transcription
 
@@ -56,22 +90,34 @@ of CMake in a temporary directory. It checks the [whisper.cpp source](https://gi
 the [base.en model](https://huggingface.co/ggerganov/whisper.cpp) and a public
 speech sample, then builds and tests the local executable. Installation
 also checks the signed helper and bundled model together before replacing
-the previous app. Later builds reuse the local audio cache.
+the previous app. The build verifies the [WeSpeaker model](https://huggingface.co/aufklarer/WeSpeaker-ResNet34-LM-CoreML)
+against pinned hashes. Later builds reuse both local models.
 There is no cloud fallback. The separate audio tracks follow the approach
 used in [Corder](https://github.com/halinskiy/Corder).
 
 - `./setup-audio --check` verifies the local model and transcribes public
   sample speech. `./test.sh` also checks conversion, mute handling, review
   and export. With Whisper installed, it exercises both tracks with speech.
-- For a playback check, open `build/audio-engine/jfk.wav` in Safari and
-  replay it after starting **Safari playback**. Expect only Safari audio.
-- In a solo Meet, wait for **muted in Meet**. Speak a test sentence, unmute,
-  wait for the indicator to change, then speak a different one. Only the
-  second sentence should appear. Leave the call and check that capture
-  ends. A solo call has no remote speaker. Test both sides with a consenting
-  second participant or a controlled Safari playback sample.
+- `./setup-speakers` verifies the cached local speaker model. When both
+  caches are present, `./test.sh` also checks per-call speaker labels.
+- For playback, open `build/audio-engine/jfk.wav` in the browser you
+  picked. Replay it after starting **App playback**. Expect only that app.
 
-## Release checks
+## Build 54 checks
+
+Simulated accessibility trees cover the lobby, mute changes, hidden
+pages, background windows, unrelated sites, nested frames and competing
+calls. Public sample audio runs through both simulated browser routes,
+the microphone path, local Whisper, speaker labeling, review and JSONL.
+These checks do not exercise live browser accessibility or device routing.
+
+A live two-person check is still open. Use headphones at both ends and
+agree before starting. Have each person speak a distinct phrase, then
+overlap, then mute locally and speak again. Check labels, omissions, timing
+and echoes. Verify that Leave stops recording and a new joined call can
+start automatically. Repeat with both Chrome and Safari.
+
+## Earlier manual checks
 
 Build 42 on an Apple Silicon Mac ran the following checks with offline
 Whisper. The test project was kept local. No participant text is a fixture.
@@ -84,15 +130,11 @@ Whisper. The test project was kept local. No participant text is a fixture.
 | Switch away from the selected Meet tab | Write stopped the session. Returning to the call did not restart capture. |
 | Review and export | Live transcripts were excluded by default. A disposable test project verified explicit inclusion, track and engine labels and JSONL export. |
 
-The two-person test is still open. With consent, use headphones on both ends.
-First have each person speak a distinct phrase, then overlap, then mute the
-local mic and speak another phrase. Check source labels, omission of muted
-speech, timing, and echoes. Verify the session ends on Leave and remains off
-when rejoining. Test longer calls for processing delays and missed turns.
-
 ## Reading a transcript in JSONL
 
 Filter for `kind == "speech_transcript"`. Group by `audio.session`, sort by
-`startedAt` and use `audio.track` (`safari` or `microphone`) for source.
-Overlapping segments are possible. The engine is `whisper_base_en` or
+`startedAt` and use `audio.track` (`safari`, `application` or `microphone`)
+for source. Other apps identify themselves in `audio.application`, for
+example `chrome`. Optional `audio.speaker` is an estimated number within
+that session. Overlapping segments are possible. The engine is `whisper_base_en` or
 `apple_on_device`. These estimates have no user or assistant role.

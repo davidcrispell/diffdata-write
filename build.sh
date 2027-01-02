@@ -5,6 +5,7 @@ umask 077
 # Require a tested offline recognizer for every installable Write package.
 # setup-audio verifies and reuses the local assets on subsequent builds.
 ./setup-audio
+./setup-speakers
 mkdir -p build/cache
 export SWIFT_MODULECACHE_PATH="$PWD/build/cache"
 export CLANG_MODULE_CACHE_PATH="$SWIFT_MODULECACHE_PATH"
@@ -21,6 +22,8 @@ swiftc -swift-version 5 -target "$(uname -m)-apple-macos14.0" -module-cache-path
 # Release builders can supply a stable Apple signing identity. Never select a key automatically.
 identity="${DIFFDATA_SIGNING_IDENTITY:--}"
 mkdir -p "$out/Contents/Helpers"
+cp -R build/wespeaker.mlmodelc "$out/Contents/Resources/"
+cp Sources/WeSpeaker-LICENSE.txt "$out/Contents/Resources/"
 cp build/audio-engine/whisper-cli "$out/Contents/Helpers/"
 cp build/audio-engine/{ggml-base.en.bin,Whisper-LICENSE.txt,jfk.wav} "$out/Contents/Resources/"
 /usr/bin/codesign --force --sign "$identity" --identifier org.diffdata.write.whisper --timestamp=none "$out/Contents/Helpers/whisper-cli"
