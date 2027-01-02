@@ -109,6 +109,17 @@ struct WriteApp: App {
             if recorder.activeProject {
                 Text("\(recorder.reviewRecords.count) saved on this Mac")
                 if recorder.live && recorder.partial { Text(recorder.status) }
+                if let shared = recorder.shared {
+                    Text(recorder.sharedStatus ?? "Shared capture")
+                    if !shared.started {
+                        Button("Start here · " + shared.source.rawValue) { recorder.startSharedHere() }
+                            .disabled(shared.task != nil)
+                    }
+                    Button(shared.started ? "Stop shared capture" : "Cancel shared capture") { recorder.stopShared() }
+                } else if !recorder.sharedChoices.isEmpty {
+                    if let status = recorder.sharedStatus { Text(status) }
+                    Button("Shared capture…") { show(); recorder.showingSharedSetup = true }
+                }
                 if let audio = recorder.audio {
                     Text(recorder.audioStatus ?? audio.mode.rawValue)
                     Button("Finish transcription") { audio.finish() }.disabled(audio.finishing)
@@ -129,7 +140,11 @@ struct WriteApp: App {
             Divider()
             Button(recorder.live ? (recorder.diagnosticMode ? "Stop test and quit" : "Pause and Quit") : "Quit DiffData Write") { quit() }
         } label: {
-            if let audio = recorder.audio {
+            if let shared = recorder.shared {
+                Label((recorder.audio == nil ? "Write · " : "Audio + ") +
+                      (shared.started ? "Capturing " : "Choose ") + shared.source.rawValue,
+                      systemImage:shared.started ? "record.circle.fill" : "scope").labelStyle(.titleAndIcon)
+            } else if let audio = recorder.audio {
                 Label("DiffData · " + audio.mode.rawValue, systemImage:"waveform.circle.fill").labelStyle(.titleAndIcon)
             } else {
                 Label("DiffData · " + recorder.modeLabel, systemImage: recorder.live ? "record.circle.fill" : recorder.mode == .paused ? "pause.circle" : "pencil.circle")

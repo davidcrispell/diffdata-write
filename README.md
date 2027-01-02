@@ -3,6 +3,11 @@
 Capture selected writing and coding sessions locally. Review the records
 before exporting them.
 
+**Google Docs OCR, Apple Notes, Pages, and TextEdit are experimental.**
+Write may miss edits or split a passage across records. Compare the capture
+with the original before exporting. Google Docs OCR estimates visible edits
+and does not retrieve revision history.
+
 ## Install
 
 On macOS 14 or later with Xcode Command Line Tools, run this in Terminal.
@@ -96,7 +101,7 @@ Desktop chat history always needs a separate local choice.
 | --- | --- |
 | CLI prompts only | None |
 | App or browser fields | Accessibility |
-| Docs with OCR | Accessibility and Screen Recording |
+| Google Docs OCR (experimental) | Accessibility and Screen Recording |
 | Safari playback | Screen & System Audio Recording |
 | Google Meet in Safari | Accessibility, Screen & System Audio Recording and Microphone |
 | Mic only | Microphone |
@@ -105,12 +110,50 @@ Some macOS versions call Accessibility **Device Control and Data Access**.
 You can defer audio permissions until your first session. Granting access leaves audio
 off. Use **Transcribe audio…** to confirm consent and start each session.
 
+## Shared capture (experimental)
+
+Ordinary chat capture reads the local composer. To include other people's
+messages or document edits, start a separate **Shared capture…** session.
+Get permission from everyone involved first. Write does not notify them.
+
+1. Select **Signal**, **Slack**, **Slack web**, or **Google Docs** in a Write
+   project. For live Docs capture, enable OCR. Start or resume the project.
+2. Open **Shared capture…**, choose the source and confirm permission.
+   By default the first view is a baseline. To save what you can already
+   see, select **Also include text already visible at the start**.
+3. Choose **Continue**. Bring the intended conversation or Doc to the front,
+   focus the message box or document, then choose **Start here** in Write’s
+   menu bar within two minutes. For Docs, wait for OCR to be ready first.
+   The menu shows the active source and the number saved.
+4. Keep that view open. Choose **Stop shared capture** in the menu to end
+   just the shared session. Switching apps, losing the target, pausing or
+   exporting ends it too. Regular writing capture follows its own settings.
+5. Open **Review records** and check each shared item you want to export.
+   Shared records start excluded. Removing them from Write does not affect
+   the original conversation or any previously exported copies.
+
+Signal group chats and DMs and Slack conversations use visible message
+bodies from macOS Accessibility. Both sides may appear, including a sent
+copy of your own recorded draft. No message database or workspace history
+is downloaded. Thread panels, media and reactions are unsupported. Scrolling,
+changing layouts and messages arriving off screen can cause gaps.
+Google Docs uses repeated observations of the same visible canvas to estimate
+insertions even when nobody is typing on this Mac. It can miss replacements,
+deletions and off-screen edits. There is no verified author attribution.
+
+If the reader cannot verify a view, choose **Paste text** and paste an
+approved excerpt. With audio enabled you can also paste a call transcript.
+Each paste is one record of up to 64 KB. Review names in pasted text.
+The JSONL kind is `collaborative_text`. Its `shared` object carries a random
+session ID and a capture method. Times refer to observation, not sending.
+A setup import cannot start a shared session. Focus projects omit this feature.
+
 ## Signal Desktop
 
 Choose **Signal** under **Configure…** or import a setup that offers it.
 Signal alone requires Accessibility. Write tracks new text in the focused
 Signal message box while the app is in front, including unsent drafts.
-It skips conversation history, incoming messages and search. If Write
+Outside Shared capture it skips conversation history, incoming messages and search. If Write
 cannot verify the editor, click in the message box and wait for
 **Signal · field active**. A prefilled draft establishes the starting point.
 Write checks for an empty editor as soon as it gets focus. If macOS reports
@@ -126,6 +169,7 @@ the project.
 
 Review Signal entries under **Review records**. A field clearing ends a
 draft. JSONL keeps the source as `Signal` and leaves submission unconfirmed.
+Incoming messages require the separate **Shared capture…** workflow above.
 The recorder does not collect Signal call audio or open a message database.
 
 ## Safari and Google Meet transcription
@@ -136,7 +180,9 @@ the local build cache again, run `./setup-audio --check` in the repository.
 Enable **Safari and voice transcripts** in Configure. Resume the project
 and choose **Transcribe audio…** for each session. Choose **Safari playback**,
 **Google Meet in Safari** or **Mic only**. Mute other Safari tabs and get
-everyone’s consent. Keep the joined Meet tab selected for call transcription.
+everyone’s consent. Keep the joined Meet tab selected for call transcription. Other people you hear
+are on the Safari track. Write records your microphone on a separate track
+when unmuted. It does not identify individual remote speakers.
 
 Choose **Finish transcription** to keep the last phrase. Transcripts start
 excluded from exports. Check them in **Review records** before including them.

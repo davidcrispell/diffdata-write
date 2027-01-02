@@ -68,6 +68,7 @@ struct WritingRecord: Identifiable {
         case estimate = "document_change"
         case fragments = "partial_text"
         case speech = "speech_transcript"
+        case shared = "collaborative_text"
     }
     let observations: [Entry] // chronological
     // The prompt's vault ID is also the exchange ID. Never export an app's
@@ -85,6 +86,7 @@ struct WritingRecord: Identifiable {
         case .response, .visibleResponse, .earlierReply: return .response
         case .docs: return .estimate
         case .speech: return .speech
+        case .shared: return .shared
         case .field:
             switch first.edit?.basis {
             case .draft, .replacement: return .draft
@@ -135,6 +137,9 @@ struct WritingRecord: Identifiable {
         case .response:
             if first.method == .visibleResponse { flags.append(.visibleReply) }
             if flags.isEmpty { return Quality(tier:.agent,flags:[]) }
+        case .shared:
+            if first.shared?.via == .ocr { flags.append(.visualEstimate) }
+            flags.append(.uncertainAuthor)
         case .estimate:
             flags += [.visualEstimate,.uncertainAuthor]
         case .speech:
@@ -165,6 +170,7 @@ struct WritingRecord: Identifiable {
         case .insertion: return "Inserted text"
         case .estimate: return "OCR estimate"
         case .speech: return "Transcript"
+        case .shared: return first.shared?.label ?? "Shared text"
         case .fragments: return observations.count == 1 ? "Partial text" : "Grouped by time"
         }
     }
@@ -176,6 +182,7 @@ struct WritingRecord: Identifiable {
         case .prompt: return first.method == .prompt ? "Prompt history" : "Local session"
         case .response: return first.method == .visibleResponse ? "Visible reply · check for truncation" : "Final reply · local session"
         case .estimate: return "Visible addition · authorship uncertain"
+        case .shared: return "May include other people · authorship unverified"
         case .speech:
             let duration = max(1, Int(updatedAt.timeIntervalSince(startedAt).rounded()))
             return "\(duration)s · \(first.audio?.engine == .whisper ? "Whisper" : "Apple Speech") · speaker unverified"
@@ -357,7 +364,7 @@ extension WritingRecord: Encodable {
     }
     private enum Key: CodingKey {
         case id, source, method, kind, startedAt, updatedAt, fragments, text, edit
-        case grouping, observations, hasGaps, submissionConfirmed, quality, role, turnId, replyTo, audio, history, conversationId, assistantMessages, fullText
+        case grouping, observations, hasGaps, submissionConfirmed, quality, role, turnId, replyTo, audio, shared, history, conversationId, assistantMessages, fullText
     }
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy:Key.self)
@@ -369,6 +376,7 @@ extension WritingRecord: Encodable {
         try c.encodeIfPresent(first.conversationId,forKey:.conversationId)
         try c.encodeIfPresent(first.history,forKey:.history)
         try c.encodeIfPresent(first.audio,forKey:.audio)
+        try c.encodeIfPresent(first.shared,forKey:.shared)
         if kind == .response {
             try c.encode("assistant",forKey:.role)
             try c.encodeIfPresent(first.replyTo,forKey:.replyTo)

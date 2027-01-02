@@ -6,6 +6,17 @@ private let ink = Color.primary
 private let quiet = Color.secondary
 private let green = Color(red: 0.10, green: 0.62, blue: 0.37)
 
+extension SourceKey {
+    // Keep reliability labels out of saved policies, connection checks and exports.
+    func experimentalCaption(offersOCR: Bool) -> String? {
+        switch self {
+        case .docs where offersOCR: return "Experimental OCR"
+        case .app(Policy.notesID), .app(Policy.pagesID), .app(Policy.textEditID): return "Experimental"
+        default: return nil
+        }
+    }
+}
+
 private struct CheckStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button {
@@ -125,6 +136,7 @@ struct Dashboard: View {
             if r.consumeQuietLaunch() { DispatchQueue.main.async { dismissWindow(id: "writing") } }
         }
         .disabled(r.restarting || r.refreshingAccess || r.requesting)
+        .sheet(isPresented:$r.showingSharedSetup) { SharedSetup(r:r) }
         .sheet(isPresented:$r.showingAudioSetup) { AudioSetup(r:r) }
         .onChange(of:r.policy) { _,_ in r.sourceSelectionChanged() }
         .alert("Remove this entry from this Mac?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } })) {
@@ -641,7 +653,7 @@ struct Dashboard: View {
                     .font(.system(size:12)).foregroundStyle(quiet).padding(.top,9)
             }
             if r.policy.docs && offered?.vision != false {
-                Toggle("Read the Google Docs canvas with on-device OCR",isOn:$r.policy.vision)
+                Toggle("Read the Google Docs canvas with on-device OCR (experimental)",isOn:$r.policy.vision)
                     .toggleStyle(CheckStyle()).padding(.top,11)
             }
             if offered == nil || offered?.manualAudio == true {
@@ -736,7 +748,10 @@ struct Dashboard: View {
     func sourceToggle(_ label: String, _ key: SourceKey, _ selected: Binding<Bool>) -> some View {
         Toggle(isOn:selected) {
             VStack(alignment:.leading,spacing:2) {
-                Text(label).lineLimit(1)
+                Text(key == .app(Policy.notesID) ? "Apple Notes" : label).lineLimit(1)
+                if let caption = key.experimentalCaption(offersOCR: offered?.vision != false) {
+                    Text(caption).font(.caption.weight(.medium)).foregroundStyle(quiet)
+                }
                 if selected.wrappedValue {
                     Text(r.checkLabel(key) ?? "Checking…")
                         .foregroundStyle(quiet).font(.system(size:11)).lineLimit(1).minimumScaleFactor(0.85)
@@ -771,6 +786,17 @@ struct Dashboard: View {
             Spacer()
             if r.mode != .finished {
                 heading("Sources").padding(.bottom, 7)
+                if !r.sharedChoices.isEmpty {
+                    HStack {
+                        if r.shared != nil {
+                            Button("Stop shared capture") { r.stopShared() }
+                        } else {
+                            Button("Shared capture…") { r.showingSharedSetup = true }
+                        }
+                        Text(r.sharedStatus ?? "Include other people’s messages or edits in a separate session.")
+                            .font(.caption).foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+                    }.padding(.bottom,7)
+                }
                 Text(r.sourceSummary).font(.system(size: 13)).foregroundStyle(quiet).lineLimit(3)
                 if !r.entries.isEmpty {
                     Text(r.savedSummary).font(.system(size:12)).foregroundStyle(quiet).lineLimit(3).padding(.top,6)
@@ -1121,9 +1147,12 @@ struct Dashboard: View {
                         }.controlSize(.small).font(.system(size:12)).padding(.top,10)
                     }
                     HStack {
-                        Text("Check for private details.").foregroundStyle(quiet)
+                        if !r.entries.contains(where:{ $0.method == .shared }) { Text("Check for private details.").foregroundStyle(quiet) }
                         Spacer()
-                        Button("Select all") { r.select([]) }
+                        if r.entries.contains(where:{ $0.method == .shared }) {
+                            Button("Select writing") { r.selectWriting() }
+                            Button("Exclude shared") { r.select(r.excluded.union(r.entries.filter { $0.method == .shared }.map(\.id))) }
+                        } else { Button("Select all") { r.select([]) } }
                         if r.entries.contains(where:{ $0.method.isReply }) {
                             Button("Exclude replies") { r.select(r.excluded.union(r.entries.filter { $0.method.isReply }.map(\.id))) }
                         }
@@ -1209,6 +1238,10 @@ struct AudioSetup: View {
             Divider()
             Text(LocalSpeech.whisper == nil ? "English · Apple Speech on this Mac" : "English · Whisper on this Mac")
                 .fontWeight(.medium)
+            if mode == .meet {
+                Text("The Safari track can include everyone you hear. Write keeps the microphone track separate and does not identify individual speakers.")
+                    .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+            }
             Text("Only text and timing are kept. Transcripts start excluded from export. Include them in Review records after checking for mistakes and private details.")
                 .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
             Toggle("I have permission to transcribe this audio and everyone on the call agrees.",
@@ -1220,5 +1253,58 @@ struct AudioSetup: View {
                     .keyboardShortcut(.defaultAction).disabled(!consent || !r.canTranscribe)
             }
         }.padding(24).frame(width:500)
+    }
+}
+
+private struct SharedSetup: View {
+    @ObservedObject var r: Recorder
+    @State private var selected: SharedSource?
+    @State private var manual = false
+    @State private var includeVisible = false
+    @State private var consent = false
+    @State private var text = ""
+    @State private var failed = false
+    @Environment(\.dismiss) private var dismiss
+    private var source: SharedSource { selected ?? r.sharedChoices.first ?? .signal }
+    private var paste: Bool { manual || !r.canWatch(source) }
+    var body: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Text("Shared capture").font(.title2.weight(.semibold))
+            Picker("Source",selection:Binding(get:{source},set:{ selected = $0; text = ""; consent = false; includeVisible = false; failed = false })) {
+                ForEach(r.sharedChoices,id:\.self) { option in
+                    Text(option == .docs ? "Google Docs OCR (experimental)" : option.rawValue).tag(option)
+                }
+            }
+            if r.canWatch(source) {
+                Picker("Method",selection:$manual) {
+                    Text("Visible capture").tag(false)
+                    Text("Paste text").tag(true)
+                }.pickerStyle(.segmented).onChange(of:manual) { consent = false; includeVisible = false; failed = false }
+            }
+            if paste {
+                Text(source == .call ? "Paste an agreed transcript here. To record a call, use Transcribe audio instead." :
+                     "Paste only the messages or edits you want to review. The excerpt will be saved as one record.")
+                TextEditor(text:$text).font(.body).frame(height:125).border(Color.secondary.opacity(0.45))
+                if failed { Text("Couldn’t save. Check the excerpt for sensitive information and keep it under 64 KB.").foregroundStyle(.red) }
+            } else {
+                Text(source == .docs ? "Capture visible additions from any editor. OCR can miss or misread changes. It cannot identify authors." :
+                     "Capture visible messages from both sides of one conversation. This is experimental. Messages may be missed and senders are unverified.")
+                Text("Choose Continue, focus the intended \(source == .docs ? "document" : "chat"), then open Write in the menu bar and choose Start here. Switching away ends shared capture.")
+                Toggle("Also include text already visible at the start",isOn:$includeVisible)
+            }
+            Text("Write doesn’t notify participants. Shared records stay on this Mac and start excluded from export.")
+                .foregroundStyle(quiet)
+            Toggle("I have permission from everyone whose contributions I’m including.",isOn:$consent)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(paste ? "Save for review" : "Continue") {
+                    if paste { failed = !r.addSharedExcerpt(text,from:source,consent:consent) }
+                    else { r.prepareShared(source,includeVisible:includeVisible,consent:consent) }
+                }.keyboardShortcut(.defaultAction)
+                    .disabled(!consent || !r.sharedChoices.contains(source) ||
+                        (paste && text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
+            }
+        }.padding(24).frame(width:486).fixedSize(horizontal:false,vertical:true)
     }
 }

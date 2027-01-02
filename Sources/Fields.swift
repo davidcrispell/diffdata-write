@@ -549,6 +549,11 @@ struct FieldReader {
             }
             context = (url.host ?? "") + url.path
             source = name
+            // Distinguish tabs of one document without adding query data to records.
+            if name == "Google Docs", let tab = URLComponents(url:url,resolvingAgainstBaseURL:false)?
+                .queryItems?.first(where:{ $0.name == "tab" })?.value {
+                context += "?tab=" + tab
+            }
             if name == "Google Docs", policy.vision, !canSeeDocs { return .idle("Waiting for the Google Docs check") }
             if name == "Google Docs", policy.vision, canSeeDocs,
                Policy.canvasRoles.contains(role) || ["AXTextField", "AXTextArea"].contains(role),

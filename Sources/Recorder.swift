@@ -144,6 +144,9 @@ final class Recorder: ObservableObject {
     @Published private(set) var status = "Ready to start"
     @Published var error: String?
     @Published var notice: String?
+    @Published var showingSharedSetup = false
+    @Published private(set) var shared: SharedSession?
+    @Published private(set) var sharedStatus: String?
     @Published var showingAudioSetup = false
     @Published private(set) var audio: AudioSession?
     @Published private(set) var audioStatus: String?
@@ -216,6 +219,7 @@ final class Recorder: ObservableObject {
         var recognizing: Task<Void,Never>?
         var waiting: DocFrame?
         var missed = 0
+        var sharedID: UUID?
         init(_ target: DocumentTarget) { draft = DocumentDraft(target) }
         func cancel() {
             recognizing?.cancel()
@@ -447,6 +451,122 @@ final class Recorder: ObservableObject {
     var canExport: Bool { audio == nil && project != nil && (live || !included.isEmpty) }
     var canTranscribe: Bool {
         live && !diagnosticMode && !configuring && project?.policy.manualAudio == true && audio == nil
+    }
+    // This session is explicitly started in the foreground. It is never
+    // configured by a setup file, the select-all shortcut, or a login item.
+    var sharedChoices: [SharedSource] {
+        guard live, !configuring, !diagnosticMode, let p = project, p.setupFile?.focus != true else { return [] }
+        return SharedSource.allCases.filter { $0.offered(by:p.policy) }
+    }
+    func canWatch(_ source: SharedSource) -> Bool {
+        guard sharedChoices.contains(source), source != .call, access, let p = project else { return false }
+        return source != .docs || (p.policy.needsScreen && screens && docsCheck == .ready)
+    }
+    func addSharedExcerpt(_ text: String, from source: SharedSource, consent: Bool) -> Bool {
+        guard consent, shared == nil, sharedChoices.contains(source) else { return false }
+        let origin = SharedOrigin(session:UUID(),via:.paste)
+        guard save(origin.entry(source,text,at:Date())) != nil else { return false }
+        sharedStatus = "Excerpt saved for review · excluded from export"
+        showingSharedSetup = false
+        return true
+    }
+    func prepareShared(_ source: SharedSource, includeVisible: Bool, consent: Bool) {
+        guard consent, canWatch(source), shared == nil, let p = project else { return }
+        shared = SharedSession(source,project:p.id,includeVisible:includeVisible)
+        sharedStatus = "Open \(source.rawValue) and choose Start here in the Write menu within two minutes."
+        showingSharedSetup = false
+    }
+    func startSharedHere() {
+        guard let s = shared, !s.started, s.task == nil else { return }
+        guard canWatch(s.source), let p = project, s.project == p.id, Date() <= s.expires,
+              let front = NSWorkspace.shared.frontmostApplication, let bundle = front.bundleIdentifier,
+              s.source.allows(bundle,policy:p.policy) else {
+            stopShared("Couldn’t verify the selected app. Open Shared capture to try again.")
+            return
+        }
+        if s.source == .docs {
+            guard let target = document?.target, target.pid == front.processIdentifier,
+                  FieldReader.read(p.policy,canSeeDocs:true).documentTarget == target else {
+                stopShared("Click inside the Doc and let OCR start before choosing Start here.")
+                return
+            }
+            pinSharedDoc(target,for:s)
+        } else {
+            sampleShared(s,pid:front.processIdentifier)
+        }
+    }
+    func pinSharedDoc(_ target: DocumentTarget, for s: SharedSession) {
+        guard shared === s, !s.started, s.source == .docs, s.project == project?.id,
+              canWatch(.docs), document?.target == target else { return }
+        finishDocument(drain:false)
+        guard shared === s, live else { return }
+        let stream = DocumentRead(target)
+        stream.sharedID = s.id
+        document = stream
+        s.document = target
+        sharedStatus = "Watching visible Docs edits · 0 saved"
+    }
+    func stopShared(_ message: String? = nil) {
+        showingSharedSetup = false
+        guard let s = shared else { return }
+        shared = nil
+        s.task?.cancel()
+        if document?.sharedID == s.id { finishDocument(drain:false) }
+        sharedStatus = message ?? "Shared capture stopped · \(s.count) saved for review"
+    }
+    private func pollShared(at now: Date) {
+        guard let s = shared else { return }
+        guard canWatch(s.source), s.project == project?.id else { stopShared(); return }
+        guard s.started else {
+            if now > s.expires { stopShared("Selection expired. Open Shared capture to try again.") }
+            return
+        }
+        guard let pid = s.pinned?.pid ?? s.document?.pid,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            stopShared("Shared capture stopped when you switched apps.")
+            return
+        }
+        if s.pinned != nil, s.task == nil, now >= s.next { sampleShared(s,pid:pid) }
+    }
+    private func sampleShared(_ s: SharedSession, pid: pid_t) {
+        guard let p = project else { return }
+        let expected = s.pinned, source = s.source, policy = p.policy
+        if expected == nil { sharedStatus = "Checking the open conversation…" }
+        s.task = Task { [weak self, weak s] in
+            let work = Task.detached(priority:.utility) {
+                SharedReader.read(source,policy:policy,pid:pid,expected:expected)
+            }
+            let frame = await withTaskCancellationHandler(operation:{ await work.value },onCancel:{ work.cancel() })
+            guard let self, let s, !Task.isCancelled, self.shared === s else { return }
+            s.task = nil
+            s.next = Date().addingTimeInterval(0.85)
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                self.stopShared("Shared capture stopped when you switched apps.")
+                return
+            }
+            self.receiveShared(frame,for:s)
+        }
+    }
+    func receiveShared(_ frame: SharedSnapshot?, for s: SharedSession) {
+        guard shared === s, live, project?.id == s.project else { return }
+        guard let frame, s.source == .slack || s.source == .signal,
+              s.pinned == nil || s.pinned == frame.target else {
+            stopShared("Conversation changed or unreadable. Use Paste text if needed.")
+            return
+        }
+        s.pinned = frame.target
+        for text in s.timeline.advance(frame.messages,scrolling:frame.scrolling) {
+            saveShared(text,for:s,via:.timeline,at:Date())
+        }
+        if shared === s { sharedStatus = "\(s.source.rawValue) · \(s.count) shared messages saved for review" }
+    }
+    private func saveShared(_ text: String, for s: SharedSession, via: SharedOrigin.Via, at date: Date) {
+        guard shared === s, s.project == project?.id, sharedChoices.contains(s.source), live else { return }
+        let origin = SharedOrigin(session:s.id,via:via)
+        if save(origin.entry(s.source,text,at:date),delayed:true) != nil {
+            s.count += 1
+            sharedStatus = "\(s.source.rawValue) · \(s.count) saved for review"
+        }
     }
     func startAudio(_ mode: AudioMode, consent: Bool) {
         guard canTranscribe, consent, let projectID = project?.id else { return }
@@ -754,6 +874,10 @@ final class Recorder: ObservableObject {
         } catch { diskError(); return false }
     }
 
+    func selectWriting() {
+        let writing = entries.filter { $0.method != .shared && $0.method != .speech && $0.history == nil }
+        select(excluded.subtracting(writing.map(\.id)))
+    }
     func select(_ ids: Set<UUID>) {
         excluded = ids
         if !saveState() { excluded = project?.excluded ?? [] }
@@ -825,7 +949,7 @@ final class Recorder: ObservableObject {
             vault = v; project = next
         } catch { diskError(); return }
         if new { claudeLocalChats.removeAll(); claudePositions.removeAll() }
-        if new { entries.removeAll(); excluded.removeAll(); audioStatus = nil; historyNote = nil }
+        if new { entries.removeAll(); excluded.removeAll(); audioStatus = nil; sharedStatus = nil; historyNote = nil }
         if openAtLogin != previousLogin { loginWarning = login.apply(openAtLogin) }
         else if openAtLogin && !simulated && !LoginItem.approved {
             loginWarning = "Open at login is off in System Settings. Reopen the app after a restart."
@@ -923,6 +1047,7 @@ final class Recorder: ObservableObject {
     }
     private func flush(_ reason: EditSummary.End = .stopped) {
         guard live else { return }
+        stopShared()
         epoch = UUID(); reading = false
         pollHistories(drain: true)
         finishField(reason)
@@ -932,6 +1057,7 @@ final class Recorder: ObservableObject {
     private func endCapture() {
         claudeTask?.cancel(); claudeTask = nil; claudeChatStatus = nil
         claudePreview = nil
+        stopShared()
         stopAudio()
         timer?.invalidate(); timer = nil
         flush()
@@ -1336,6 +1462,7 @@ final class Recorder: ObservableObject {
             (!diagnosticMode && now.timeIntervalSince(max(field?.start ?? last,checkpointAt)) >= 3) {
             persistField()
         }
+        pollShared(at:now)
         pollWindowReplies(at:now)
         pollOpenChat(at:now)
         guard live, policy.needsAccess, !reading else { return }
@@ -2095,7 +2222,7 @@ final class Recorder: ObservableObject {
         let now = Date()
         let active = FieldReader.activityAge < 1.5 || now.timeIntervalSince(stream.draft.lastActivity) < 1.6
         guard photo == nil, now >= nextPhoto,
-              now.timeIntervalSince(lastPhoto) >= (active ? 0.22 : 2.7) else { return }
+              now.timeIntervalSince(lastPhoto) >= (active ? 0.22 : stream.sharedID != nil ? 0.9 : 2.7) else { return }
         lastPhoto = now
         let session = epoch, snapshot = policy
         photo = Task { [weak self, weak stream] in
@@ -2177,6 +2304,13 @@ final class Recorder: ObservableObject {
     }
     private func accept(_ page: Page, at time: Date, activity: TimeInterval, scroll: TimeInterval,
                         stream: DocumentRead, retriedAfter: OCRIssue? = nil, filteredCaret: Bool = false) {
+        if let id = stream.sharedID {
+            guard let s = shared, s.id == id, document === stream, s.document == stream.target else { return }
+            if let insertion = s.page.advance(page,scroll:scroll) {
+                saveShared(insertion,for:s,via:.ocr,at:time)
+            }
+            return
+        }
         let entry = stream.draft.accept(page:page,at:time,activity:activity,scroll:scroll)
         trace?.page(page,at:time,activity:activity,scroll:scroll,draft:stream.draft,retriedAfter:retriedAfter,filteredCaret:filteredCaret)
         if let entry { save(entry,delayed:closingDocument === stream) }
@@ -2195,6 +2329,11 @@ final class Recorder: ObservableObject {
         // and after acquisition can finish recognition on a normal switch.
         photo?.cancel(); photo = nil
         lastPhoto = .distantPast; nextPhoto = .distantPast
+        if let id = stream.sharedID {
+            stream.cancel()
+            if shared?.id == id { stopShared("Shared Docs capture stopped when the view changed.") }
+            return
+        }
         if drain && stream.recognizing != nil && access && screens && policy.needsScreen {
             finishClosingDocument()
             if live { closingDocument = stream }
@@ -2244,6 +2383,7 @@ final class Recorder: ObservableObject {
     private func diskError() {
         claudeTask?.cancel(); claudeTask = nil; claudeChatStatus = nil
         claudePreview = nil; sessionPreviews.removeAll()
+        stopShared()
         stopAudio()
         timer?.invalidate(); timer = nil
         epoch = UUID(); reading = false
@@ -2301,11 +2441,11 @@ final class Recorder: ObservableObject {
                           conversationId:candidate.conversationId ?? original.conversationId)
         }
         do {
-            // Commit exclusion first so a crash cannot include a new call
-            // or Focus observation before review. Preserve edits to an
+            // Commit exclusion first so a crash cannot include a new call,
+            // shared record or Focus observation before review. Preserve edits to an
             // existing observation without undoing its review decision.
             let focus = project?.setupFile?.focus == true
-            if entry.method == .speech || (focus && !excluded.contains(entry.id) && !entries.contains(where:{ $0.id == entry.id })) {
+            if entry.method == .speech || entry.method == .shared || (focus && !excluded.contains(entry.id) && !entries.contains(where:{ $0.id == entry.id })) {
                 excluded.insert(entry.id)
                 guard saveState() else { return nil }
             }
@@ -2402,6 +2542,8 @@ final class Recorder: ObservableObject {
         let replies = selected.filter { $0.kind == .response }.count
         var summary = estimates == 0 ? "" : " Includes \(estimates) Google Docs visual estimates."
         if replies > 0 { summary += " Includes \(replies) agent \(replies == 1 ? "reply" : "replies")." }
+        let collaborative = selected.filter { $0.kind == .shared }.count
+        if collaborative > 0 { summary += " Includes \(collaborative) shared records that may contain other people’s text." }
         let speech = selected.filter { $0.kind == .speech }.count
         if speech > 0 { summary += " Includes \(speech) transcript segments." }
         p.message = "Save selected records as local JSONL.\(summary)" + (mode == .finished ? "" : " Saving ends recording for this project.")

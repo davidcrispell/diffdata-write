@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DiffData Write · Start here</title>
+<style>
+:root{color-scheme:light;--ink:#112f2e;--teal:#096d5b;--muted:#475e58;--line:#ccdad3;--sand:#f4f6f1;--paper:#fff}
+*{box-sizing:border-box}body{margin:0;background:var(--sand);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif}
+main{max-width:860px;margin:auto;padding:44px 54px 36px;background:var(--paper)}
+header,footer,.top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+header{border-bottom:1px solid var(--line);padding-bottom:19px}
+.brand{display:flex;gap:12px;align-items:center;font-size:19px;font-weight:660;letter-spacing:-.55px}
+.meta,footer{font-size:13px;color:var(--muted)}h1,h2,p{margin:0}
+h1{font-size:clamp(32px,5vw,46px);font-weight:670;letter-spacing:-1.8px;line-height:1.05;margin:31px 0 12px}
+h2{font-size:21px;line-height:1.3;letter-spacing:-.6px;margin-bottom:6px}
+p{color:var(--muted)}strong{color:var(--ink);font-weight:620}a{color:var(--teal);text-underline-offset:3px}
+.intro{font-size:18px;max-width:620px}.note{padding:13px 18px;margin:19px 0 8px;background:#eef6f2;border-left:3px solid var(--teal);font-size:14px}
+section{padding:20px 0 18px;display:grid;grid-template-columns:40px auto;gap:5px;border-bottom:1px solid var(--line);break-inside:avoid}
+.n{color:var(--teal);font:600 15px/1.8 ui-monospace,monospace}
+p+p{margin-top:8px}code{font: .91em ui-monospace,"SF Mono",monospace;overflow-wrap:anywhere;color:var(--ink)}
+details{border-bottom:1px solid var(--line);font-size:15px;padding:15px 0}summary{cursor:pointer;font-weight:600}
+details p{margin-top:9px}footer{padding-top:19px}svg{color:var(--teal)}.fine{font-size:14px}
+@media(max-width:600px){main{padding:22px}section{grid-template-columns:30px auto}}
+@media print{main{padding:0;max-width:none}body{font-size:11pt;background:#fff}details{break-inside:avoid}h1{font-size:30px}.intro{font-size:12pt}section{padding:11px 0}header{padding-bottom:10px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="brand"><svg width="32" height="36" viewBox="0 0 32 36" aria-hidden="true"><path d="M2 10 23 2l6 17-21 8Z" fill="currentColor"/><path d="m2 10 17 5L23 2M8 27l11-12 10 4" fill="none" stroke="#fff" stroke-width="1.6"/><path d="M8 27q1 4 5 4t5 4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>DiffData Write</div>
+<div class="meta">Version @VERSION@ &nbsp;·&nbsp; Build @BUILD@ &nbsp;·&nbsp; Apple silicon</div>
+</header>
+<h1>Your first recording</h1>
+<p class="intro">Choose what to capture, try a short exchange and review the local copy before you export it.</p>
+<div class="note"><strong>Internal test build for macOS 14 or later.</strong> This copy is signed locally and hasn’t been notarized by Apple. If macOS blocks it, leave your security settings in place and ask the sender for a notarized copy. <a href="https://support.apple.com/en-us/102445">Apple’s guidance</a></div>
+<section><span class="n">01</span><div>
+<h2>Install once</h2>
+<p>Extract the entire ZIP. If Write is running, choose <strong>Pause and Quit</strong> or <strong>Quit DiffData Write</strong> from the menu bar. Double-click <strong>Install.command</strong> beside this guide. Keep the <strong>Support</strong> folder in place until setup opens.</p>
+<p class="fine">Terminal checks the package and tests Whisper with a supplied speech sample. No microphone is used for that check. Next time, open <strong>DiffData Write</strong> from your home folder’s Applications folder.</p>
+</div></section>
+<section><span class="n">02</span><div>
+<h2>Choose your sources</h2>
+<p><strong>Google Docs OCR, Apple Notes, Pages, and TextEdit are experimental.</strong> Write may miss edits or split a passage across records. Compare the capture with the original before exporting.</p>
+<p>For a first test, select <strong>Coding agents only</strong>. This selects Claude Code and Codex CLI in every project folder, plus Claude and ChatGPT/Codex desktop. Deselect anything you want to keep private. Desktop capture can include unsent drafts. Leave earlier chat history off for a new-messages-only test.</p>
+<p>Choose <strong>Set up permissions…</strong> if shown, then <strong>Start project</strong> or <strong>Save and resume</strong>. The desktop readers need Accessibility. For CLI-only capture, deselect both desktops.</p>
+</div></section>
+<section><span class="n">03</span><div>
+<h2>Check one exchange</h2>
+<p>Send a harmless prompt in a selected client. Keep the chat open while it answers. In the Write menu, choose <strong>Open DiffData Write…</strong> and then <strong>Agent transcripts</strong>. Look for the prompt, any visible progress and the final answer. <strong>Copy full reply</strong> combines the included steps when available.</p>
+<p class="fine">Desktop replies and brief progress updates can be missed. Check the text against the original. A draft in <strong>All records</strong> alone does not confirm a captured reply.</p>
+</div></section>
+<section><span class="n">04</span><div>
+<h2>Pause, review, then decide</h2>
+<p><strong>Pause</strong> in the menu bar stops new capture. Closing the window can leave recording active. In <strong>Review records</strong>, uncheck material to exclude it or use the trash button to remove an entry. Excluding a prompt also excludes its reply.</p>
+<p><strong>Export project…</strong> ends the project on successful export and writes selected records to a JSONL file you choose. It does not upload the file. Review it before sharing. You can also keep the project local without exporting.</p>
+</div></section>
+<details><summary>Include other people’s messages and edits · Experimental</summary>
+<p>Get permission from everyone involved. Write does not send a notice. In an active Write project, open <strong>Shared capture…</strong> and choose a selected source. For existing visible text, check <strong>Also include text already visible at the start</strong>. Otherwise the first view is a baseline.</p>
+<p>Choose <strong>Continue</strong>. Focus the intended Signal or Slack conversation or Google Doc, then use <strong>Start here</strong> in Write’s menu bar within two minutes. Keep that view in front. Choose <strong>Stop shared capture</strong> to end the session. Switching apps also ends it. Ordinary writing capture can continue.</p>
+<p>Only visible message text or estimated Docs additions are eligible. The reader may miss content and cannot verify authors. If a view cannot be read, use <strong>Paste text</strong> for an approved excerpt or call transcript. Shared items start excluded. Select each one you want in <strong>Review records</strong>.</p>
+</details>
+<details><summary>Other sources and audio</summary>
+<p>In <strong>Configure…</strong>, select the apps you use or import a setup file. Google Docs capture estimates visible edits with OCR. It does not retrieve document revision history.</p>
+<p>For a call, get everyone’s agreement before choosing <strong>Transcribe audio…</strong>. Write does not notify participants. Keep the Google Meet tab selected in Safari and mute other Safari tabs. <strong>Finish transcription</strong> saves the final segment. Audio transcripts start excluded from export. In Meet, remote voices share the Safari track. Your microphone has its own track. Whisper runs in English and does not identify individual speakers.</p>
+</details>
+<details><summary>Local data and access</summary>
+<p>Regular Write projects are stored under <code>~/Library/Application Support/DiffData Write</code>. Removing the app does not remove these records. Unchecking a record leaves it on the Mac. Changes in Write do not change copies already exported.</p>
+<p>Only allow sources you have permission to record. Keep private apps deselected. On an upgrade, macOS may ask again for access. Use <strong>Configure…</strong> to check selected sources before resuming.</p>
+</details>
+<details><summary>Build this version from source</summary>
+<p>The prebuilt installer works offline. To build the same version yourself, quit Write, extract <a href="Support/Source.zip">Support/Source.zip</a>, and open Terminal in the extracted source folder. Run <code>./start</code> with Xcode Command Line Tools and an internet connection. It prepares Whisper automatically.</p>
+</details>
+<footer><span>DiffData Write &nbsp;·&nbsp; Local evaluation</span><a href="Support/Source.zip">Source and README for build @BUILD@</a></footer>
+</main>
+</body>
+</html>

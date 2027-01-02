@@ -19,7 +19,7 @@ cat >"$out/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 swiftc -D TESTING -swift-version 5 -module-cache-path "$SWIFT_MODULECACHE_PATH" -parse-as-library \
-    Sources/{Writing,Records,ChatHistory,Histories,Codex,CodexHooks,Replies,DesktopReplies,ClaudeReplies,ClaudeExchange,ClaudeTranscript,Fields,Documents,Health,Project,SetupFile,SetupAccess,Diagnostics,SpeechAudio,SafariAudio,Recorder,Window}.swift \
+    Sources/{Writing,Records,SharedCapture,ChatHistory,Histories,Codex,CodexHooks,Replies,DesktopReplies,ClaudeReplies,ClaudeExchange,ClaudeTranscript,Fields,Documents,Health,Project,SetupFile,SetupAccess,Diagnostics,SpeechAudio,SafariAudio,Recorder,Window}.swift \
     Tests/CanvasCheck.swift -o "$out/Contents/MacOS/CanvasCheck"
 /usr/bin/codesign --force --sign - --timestamp=none "$out"
 /usr/bin/codesign --verify --strict "$out"

@@ -702,6 +702,19 @@ private func event(_ message: String, at time: Date = Date().addingTimeInterval(
 }
 
 @MainActor private func allSelected(_ root: URL) throws {
+    step("Experimental capture labels in setup and isolated tests")
+    let editors = [Policy.notesID, Policy.pagesID, Policy.textEditID]
+    let experimental = Policy.supportedApps.keys.filter {
+        SourceKey.app($0).experimentalCaption(offersOCR: false) == "Experimental"
+    }
+    check(Set(experimental) == Set(editors), "mark only the three native editors")
+    check(SourceKey.docs.experimentalCaption(offersOCR: true) == "Experimental OCR" &&
+          SourceKey.docs.experimentalCaption(offersOCR: false) == nil, "scope the Docs warning to OCR")
+    check(Set(TestSource.allCases.filter { $0.title.contains("(experimental)") }) ==
+          Set([.docs, .notes, .pages, .textEdit]), "test picker marks the same four sources")
+    check(TestSource.notes.policy.apps[Policy.notesID] == "Notes" &&
+          TestSource.docs.rawValue == "Google Docs", "display labels preserve source identities")
+
     step("All five selected connections, startup gating, chat redraws and end-to-end export")
     let dir = root.appendingPathComponent("all-selected")
     try Vault.makePrivate(dir)
@@ -4565,6 +4578,7 @@ private func cliProgressChecks() throws {
         try await laterScreenAccess(root)
         try await testNavigation(root)
         try allSelected(root)
+        try sharedSessions(root)
         try structuredReview(root)
         try composerInterruptions(root)
         try composerRetries(root)
@@ -6394,4 +6408,86 @@ private func audioFixture(_ format: AVAudioFormat, frames: Int) throws -> CMSamp
     check(restored.reviewGroups.count == 2 && restored.entries.count == 4,"context survives a restart")
     restored.remove(id)
     check(restored.entries.isEmpty,"removing the recorded prompt removes its attached context as well")
+}
+
+@MainActor private func sharedSessions(_ root: URL) throws {
+    step("Scoped collaborative messages, visible Docs changes, separate review and export")
+    var p = Policy()
+    p.apps = [Policy.signalID:"Signal", Policy.slackID:"Slack"]
+    p.tools = []; p.slackWeb = false; p.manualAudio = true
+    check(!SharedSource.slack.allows("com.apple.Safari",policy:p), "desktop Slack selection cannot enable the web reader")
+    check(SharedSource.signal.allows(Policy.signalID,policy:p) &&
+          !SharedSource.signal.allows(Policy.signalID + "-beta",policy:p), "pin exact Signal client")
+    let base = root.appendingPathComponent("shared")
+    let r = Recorder(options:Options(["--show"]),base:base,simulated:true)
+    r.appear(); r.simulateAccess(true,screen:true); r.policy = p
+    check(r.sharedChoices.isEmpty, "no shared reader before a project starts")
+    r.confirmSetup()
+    check(r.shared == nil && Set(r.sharedChoices) == Set(SharedSource.allCases),"source selection never starts shared capture")
+    try render(r,"shared")
+    r.prepareShared(.signal,includeVisible:true,consent:false)
+    check(r.shared == nil && !r.addSharedExcerpt("sample",from:.slack,consent:false), "confirmation required for both paths")
+    r.prepareShared(.signal,includeVisible:false,consent:true)
+    guard let s = r.shared else { check(false,"Signal ready"); return }
+    let chat = SharedTarget(pid:13,window:9,route:"temporary-route",header:"temporary-header")
+    func rows(_ last: Int, _ target: SharedTarget, scroll: Bool = false) -> SharedSnapshot {
+        SharedSnapshot(target:target,messages:(max(1,last-2)...last).map {
+            SharedRow(key:"private-key-\($0)",text:$0 == 1 ? "old message" : "hello world")
+        },scrolling:scroll)
+    }
+    r.receiveShared(rows(1,chat),for:s)
+    check(r.entries.isEmpty,"exclude already visible messages by default")
+    r.receiveShared(rows(2,chat),for:s)
+    r.receiveShared(rows(2,chat),for:s)
+    r.receiveShared(rows(3,chat),for:s)
+    check(r.entries.count == 2 && r.entries.allSatisfy { $0.text == "hello world" } && r.exportRecords.isEmpty,
+          "identical messages from separate rows survive, repeats do not")
+    r.receiveShared(rows(4,chat,scroll:true),for:s)
+    r.receiveShared(rows(4,chat),for:s)
+    r.receiveShared(rows(19,chat),for:s)
+    check(r.entries.count == 2, "scroll and disconnected windows do not import history")
+    let other = SharedTarget(pid:13,window:9,route:"temporary-route",header:"another chat")
+    r.receiveShared(rows(20,other),for:s)
+    check(r.shared == nil && r.entries.count == 2,"stop before saving anything from another conversation")
+    r.prepareShared(.slack,includeVisible:true,consent:true)
+    guard let slack = r.shared else { check(false,"Slack ready"); return }
+    r.receiveShared(rows(2,chat),for:slack)
+    check(r.entries.count == 4 && r.entries.first?.source == "Slack" && r.exportRecords.isEmpty,
+          "include visible is session-specific and still excluded")
+    r.pause()
+    r.receiveShared(rows(3,chat),for:slack)
+    check(r.shared == nil && r.entries.count == 4,"late result after pause ignored")
+    r.start()
+    check(r.shared == nil && r.exportRecords.isEmpty,"resume does not reactivate shared sessions")
+    r.prepareShared(.docs,includeVisible:false,consent:true)
+    r.observe(.document(target))
+    guard let docs = r.shared else { check(false,"Docs ready"); return }
+    r.pinSharedDoc(target,for:docs)
+    let a = Page(lines:[Line(text:"Initial content",x:0.12,y:0.18)])
+    let b = Page(lines:[Line(text:"Initial content + collaboration",x:0.12,y:0.18)])
+    let time = Date()
+    for (i,page) in [a,a,b,b,b].enumerated() {
+        r.accept(page,at:time.addingTimeInterval(Double(i)),activity:90,scroll:90)
+    }
+    check(r.entries.count == 5 && r.entries.contains { $0.shared?.via == .ocr && $0.text.contains("collaboration") && !$0.text.contains("Initial") },
+          "accept a stable addition without local typing, never copy the baseline")
+    r.changeFocus()
+    check(r.shared == nil && r.exportRecords.isEmpty,"changing documents ends collaboration and keeps OCR excluded")
+    check(r.addSharedExcerpt("Local excerpt\nLine two",from:.call,consent:true), "keep multiline call excerpt")
+    check(!r.addSharedExcerpt("123456",from:.call,consent:true),"normal sensitive text filter applies")
+    check(SharedReader.messageText(["\u{2068}Sender\u{2069}","Body","9:45 PM"],signal:true) == "Body",
+          "Signal row omits the sender and displayed time")
+    r.selectWriting()
+    check(r.exportRecords.isEmpty,"bulk selection cannot silently include shared text")
+    let reloaded = Recorder(options:Options(["--show"]),base:base,simulated:true)
+    check(reloaded.entries.count == 6 && reloaded.exportRecords.isEmpty && reloaded.shared == nil, "review decisions persist without rearming")
+    guard let e = r.entries.last else { return }
+    r.setIncluded(e.id,true)
+    let out = root.appendingPathComponent("shared-export.jsonl")
+    check(r.finishExport(to:out),"export only the checked shared record")
+    let json = try String(contentsOf:out,encoding:.utf8)
+    let row = try JSONSerialization.jsonObject(with:Data(json.utf8)) as? [String:Any]
+    check(row?["kind"] as? String == "collaborative_text" && row?["role"] == nil &&
+          row?["submissionConfirmed"] as? Bool == false && !json.contains("temporary-") &&
+          !json.contains("private-key-") && !json.contains("Local excerpt"), "no author claim, private route or unreviewed content")
 }

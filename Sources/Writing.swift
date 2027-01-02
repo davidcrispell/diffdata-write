@@ -104,6 +104,7 @@ struct Entry: Identifiable, Codable, Equatable {
         case earlierPrompt = "chatgpt_history_prompt"
         case earlierReply = "chatgpt_history_reply"
         case speech = "local_speech_recognition"
+        case shared = "shared_text"
 
         var isReply: Bool { self == .response || self == .visibleResponse || self == .earlierReply }
         var isEarlier: Bool { self == .earlierPrompt || self == .earlierReply }
@@ -118,6 +119,7 @@ struct Entry: Identifiable, Codable, Equatable {
             case .earlierPrompt: return "Earlier prompt"
             case .earlierReply: return "Earlier reply"
             case .speech: return "Transcript"
+            case .shared: return "Shared text"
             }
         }
     }
@@ -134,6 +136,7 @@ struct Entry: Identifiable, Codable, Equatable {
     var replyTo: UUID? = nil
     var userAttached: Bool? = nil
     var audio: AudioOrigin? = nil
+    var shared: SharedOrigin? = nil
     var history: ChatHistoryOrigin? = nil
     var conversationId: UUID? = nil
     var progressMessages: [String]? = nil
@@ -185,6 +188,11 @@ struct Entry: Identifiable, Codable, Equatable {
                   history.offset < 0 || (history.offset == 1 && replyTo == history.before) || history.offset > 1,
                   fragments.count == 1, edit == nil, userAttached == nil else { return false }
         }
+        if let shared {
+            guard method == .shared, shared.valid(source:source), edit == nil, audio == nil,
+                  history == nil, replyTo == nil, conversationId == nil, userAttached == nil,
+                  fragments.count == 1, updatedAt >= startedAt else { return false }
+        } else if method == .shared { return false }
         return method.isEarlier == (history != nil) &&
         (method == .speech) == (audio != nil) &&
         (audio == nil || (edit == nil && userAttached == nil && fragments.count == 1 &&

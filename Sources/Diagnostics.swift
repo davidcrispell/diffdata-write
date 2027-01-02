@@ -13,6 +13,9 @@ enum TestSource: String, Codable, CaseIterable {
         switch self {
         case .codex: return "Codex chats"
         case .claude: return "Claude Desktop"
+        case .docs: return "Google Docs OCR (experimental)"
+        case .notes: return "Apple Notes (experimental)"
+        case .pages, .textEdit: return rawValue + " (experimental)"
         default: return rawValue
         }
     }
