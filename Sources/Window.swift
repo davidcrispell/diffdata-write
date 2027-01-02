@@ -350,6 +350,10 @@ struct Dashboard: View {
                         }.pickerStyle(.menu).frame(maxWidth:320).padding(.top,10)
                     }
                     let source = r.diagnosticSource
+                    if settingUp, let sharedSource = SharedSource(rawValue:source.rawValue) {
+                        SharedViewCheck(source:sharedSource,policy:source.policy,ready:r.access && (source != .docs || r.screens))
+                            .id(source).padding(.top,10)
+                    }
                     let chat = source == .codex ? "Codex" : source.rawValue
                     if r.testKind == .free {
                         let whereToWrite = source == .docs ? "a Google Doc" :
@@ -1306,5 +1310,46 @@ private struct SharedSetup: View {
                         (paste && text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
             }
         }.padding(24).frame(width:486).fixedSize(horizontal:false,vertical:true)
+    }
+}
+
+private struct SharedViewCheck: View {
+    let source: SharedSource
+    let policy: Policy
+    let ready: Bool
+    @State private var expected = ""
+    @State private var checking = false
+    @State private var report = ""
+    @State private var expanded = false
+    var body: some View {
+        DisclosureGroup("Check a shared view without saving text",isExpanded:$expanded) {
+            VStack(alignment:.leading,spacing:8) {
+                Text("Use only with permission. Start the check, then focus the exact view within 12 seconds. This check reports counts only.")
+                    .foregroundStyle(quiet).fixedSize(horizontal:false,vertical:true)
+                TextField(source == .docs ? "Google Doc URL including the tab" : "Exact conversation title",text:$expected)
+                    .disabled(checking)
+                HStack {
+                    Button(checking ? "Cancel check" : "Check in 12 seconds") {
+                        report = ""
+                        checking.toggle()
+                    }.disabled(!checking && (!ready || expected.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
+                    Text(report).font(.caption).fixedSize(horizontal:false,vertical:true)
+                }
+            }.padding(.vertical,6)
+        }.onChange(of:expanded) { if !expanded { checking = false; expected = ""; report = "" } }
+        .task(id:checking) {
+            guard checking else { return }
+            for remaining in (1...12).reversed() {
+                report = "Switch to \(source.rawValue) · \(remaining)s"
+                do { try await Task.sleep(for:.seconds(1)) } catch { return }
+            }
+            guard ready, !Task.isCancelled else { return }
+            let title = expected.trimmingCharacters(in:.whitespacesAndNewlines)
+            report = "Checking…"
+            let result = await SharedReader.checkView(source,expected:title,policy:policy)
+            guard !Task.isCancelled else { return }
+            report = result
+            checking = false
+        }
     }
 }

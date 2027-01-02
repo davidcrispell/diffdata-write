@@ -801,10 +801,11 @@ enum DocumentImage {
 }
 
 enum LocalVision {
-    // Normalize the same crop once for both recognizers. Only recognition
+    enum Pass { case accurate, retry }
+    // Normalize the same crop once for both passes. Only recognition
     // errors can cause a second pass. No additional image is acquired.
     static func read(_ source: CGImage,
-                     using run: (CGImage,VNRequestTextRecognitionLevel) throws -> Page = recognize) -> OCRResult {
+                     using run: (CGImage,Pass) throws -> Page = recognize) -> OCRResult {
         var rows: Page.Scanlines?
         let (image,filtered) = DocumentImage.prepare(source) { rows = $0 }
         do {
@@ -821,7 +822,7 @@ enum LocalVision {
                 return OCRResult(page:nil,retriedAfter:first,failure:OCRIssue(.bitmap))
             }
             do {
-                var page = try autoreleasepool { try run(image,.fast) }
+                var page = try autoreleasepool { try run(image,.retry) }
                 page.scanlines = rows
                 guard !page.lines.isEmpty else {
                     return OCRResult(page:nil,retriedAfter:first,failure:OCRIssue(.emptyRetry))
@@ -832,9 +833,25 @@ enum LocalVision {
             }
         }
     }
-    static func recognize(_ image: CGImage, level: VNRequestTextRecognitionLevel = .accurate) throws -> Page {
+    static func recognize(_ input: CGImage, level: Pass = .accurate) throws -> Page {
+        // Some Vision installations reject the fast recognizer. Retry the
+        // original crop at a different resolution with the accurate model.
+        // Bounds stay normalized and there is no additional screen read.
+        let image: CGImage
+        if level == .retry {
+            let factor: CGFloat = max(input.width,input.height) <= 2400 ? 1.5 : 0.85
+            let width = max(1,Int(CGFloat(input.width) * factor))
+            let height = max(1,Int(CGFloat(input.height) * factor))
+            guard let context = CGContext(data:nil,width:width,height:height,bitsPerComponent:8,bytesPerRow:0,
+                space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue)
+                else { throw CocoaError(.fileReadUnknown) }
+            context.interpolationQuality = .high
+            context.draw(input,in:CGRect(x:0,y:0,width:width,height:height))
+            guard let copy = context.makeImage() else { throw CocoaError(.fileReadUnknown) }
+            image = copy
+        } else { image = input }
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = level
+        request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
         request.minimumTextHeight = Float(9.0 / Double(image.height))
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])

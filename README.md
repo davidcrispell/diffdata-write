@@ -116,6 +116,13 @@ Ordinary chat capture reads the local composer. To include other people's
 messages or document edits, start a separate **Shared capture…** session.
 Get permission from everyone involved first. Write does not notify them.
 
+To check a view without saving its text, choose **Test capture** and select
+Signal, Slack or Google Docs. Expand **Check a shared view without saving text**,
+enter the exact conversation title or Doc URL including the selected tab,
+then choose **Check in 12 seconds**. Focus that chat or document and keep it
+in front. The check reports counts only. Leave **Start test** untouched.
+This is separate from the normal recording controls.
+
 1. Select **Signal**, **Slack**, **Slack web**, or **Google Docs** in a Write
    project. For live Docs capture, enable OCR. Start or resume the project.
 2. Open **Shared capture…**, choose the source and confirm permission.

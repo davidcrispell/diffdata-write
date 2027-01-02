@@ -6418,6 +6418,13 @@ private func audioFixture(_ format: AVAudioFormat, frames: Int) throws -> CMSamp
     check(!SharedSource.slack.allows("com.apple.Safari",policy:p), "desktop Slack selection cannot enable the web reader")
     check(SharedSource.signal.allows(Policy.signalID,policy:p) &&
           !SharedSource.signal.allows(Policy.signalID + "-beta",policy:p), "pin exact Signal client")
+    check(SharedReader.titleMatches("\u{2068}Research\u{2069}",expected:"Research") &&
+          !SharedReader.titleMatches("Other Research",expected:"Research"), "one-shot check pins the exact title")
+    let tab = DocumentTarget(pid:101,windowID:23,frame:.zero,area:.zero,context:"docs.google.com/document/d/Q2/edit?tab=t.alpha")
+    check(SharedReader.docMatches(tab,link:"https://docs.google.com/document/d/Q2/edit?tab=t.alpha#heading=h.1") &&
+          !SharedReader.docMatches(tab,link:"https://docs.google.com/document/d/Q2/edit?tab=t.other") &&
+          !SharedReader.docMatches(tab,link:"https://docs.google.com/document/d/other/edit?tab=t.alpha"),
+          "one-shot check verifies document and tab before reading pixels")
     let base = root.appendingPathComponent("shared")
     let r = Recorder(options:Options(["--show"]),base:base,simulated:true)
     r.appear(); r.simulateAccess(true,screen:true); r.policy = p

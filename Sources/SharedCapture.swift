@@ -274,7 +274,7 @@ enum SharedReader {
         return result.sorted { $0.0 < $1.0 }.map(\.1)
     }
 
-    static func read(_ source: SharedSource, policy: Policy, pid: pid_t, expected: SharedTarget?) -> SharedSnapshot? {
+    static func read(_ source: SharedSource, policy: Policy, pid: pid_t, expected: SharedTarget?, onlyTitle: String? = nil) -> SharedSnapshot? {
         guard source == .signal || source == .slack, AXIsProcessTrusted(), !IsSecureEventInputEnabled(),
               let front = NSWorkspace.shared.frontmostApplication, let bundle = front.bundleIdentifier,
               front.processIdentifier == pid, source.allows(bundle,policy:policy), front.isActive else { return nil }
@@ -296,6 +296,7 @@ enum SharedReader {
         }
         let signal = source == .signal
         guard let path = route(), !path.isEmpty, let (header,list,name) = pane(win,signal:signal) else { return nil }
+        if let onlyTitle, !titleMatches(name,expected:onlyTitle) { return nil }
         let target = SharedTarget(pid:pid,window:id,route:path,header:name,headerIdentity:CFHash(header))
         guard expected == nil || expected == target, !Task.isCancelled,
               let items = rows(list,signal:signal,in:rect), !items.isEmpty, front.isActive,
@@ -303,5 +304,52 @@ enum SharedReader {
               route() == path, let (after,afterList,afterName) = pane(win,signal:signal),
               CFEqual(header,after), CFEqual(list,afterList), afterName == name, front.isActive else { return nil }
         return SharedSnapshot(target:target,messages:items,scrolling:FieldReader.scrollAge < 0.65)
+    }
+}
+
+// A separate one-shot diagnostic. The report contains counts only.
+// Verify the user's expected destination before reading the timeline or canvas.
+extension SharedReader {
+    static func titleMatches(_ actual: String, expected: String) -> Bool {
+        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn:"\u{2068}\u{2069}"))
+        let name = actual.trimmingCharacters(in:trim)
+        let wanted = expected.trimmingCharacters(in:trim)
+        return !wanted.isEmpty && (name == wanted || name == "Messages in " + wanted)
+    }
+    static func docMatches(_ target: DocumentTarget, link: String) -> Bool {
+        guard let url = URL(string:link), url.scheme == "https", url.host == "docs.google.com",
+              url.user == nil, url.password == nil, url.port == nil,
+              let actual = URL(string:"https://" + target.context), actual.host == url.host else { return false }
+        func document(_ u: URL) -> String? {
+            let parts = u.pathComponents
+            guard parts.count >= 5, parts[1] == "document", parts[parts.count-3] == "d",
+                  parts.last == "edit" else { return nil }
+            return parts[parts.count-2]
+        }
+        func tab(_ u: URL) -> String? {
+            URLComponents(url:u,resolvingAgainstBaseURL:false)?.queryItems?.first { $0.name == "tab" }?.value
+        }
+        return document(url) != nil && document(url) == document(actual) &&
+            (tab(url) == nil || tab(url) == tab(actual))
+    }
+
+    static func checkView(_ source: SharedSource, expected: String, policy: Policy) async -> String {
+        guard !Task.isCancelled, let front = NSWorkspace.shared.frontmostApplication,
+              let bundle = front.bundleIdentifier, source.allows(bundle,policy:policy)
+        else { return "The selected app wasn’t in front. Nothing saved." }
+        if source == .docs {
+            guard let target = FieldReader.read(policy,canSeeDocs:true).documentTarget,
+                  docMatches(target,link:expected) else { return "Couldn’t verify that Doc and tab. Click inside it and retry." }
+            guard !Task.isCancelled, let image = try? await LocalVision.sample(target,policy:policy),
+                  !Task.isCancelled, let page = LocalVision.read(image.image).page,
+                  !page.lines.isEmpty else { return "Verified the Doc but couldn’t read text. Nothing saved." }
+            return "Verified the Doc. OCR read \(page.lines.count) lines and \(page.string.count) characters. Nothing saved."
+        }
+        guard let frame = read(source,policy:policy,pid:front.processIdentifier,expected:nil,onlyTitle:expected) else {
+            return "Couldn’t verify a readable conversation with that title. Nothing saved."
+        }
+        var timeline = SharedTimeline(includeVisible:true)
+        let text = timeline.advance(frame.messages,scrolling:false)
+        return "Verified \(source.rawValue). Read \(text.count) message bodies and \(text.reduce(0) { $0 + $1.count }) characters. Nothing saved."
     }
 }
